@@ -8,7 +8,7 @@ use crate::{
     },
     utils::PortablePermissions,
 };
-use russh_sftp::protocol::{Status, StatusCode};
+use russh_sftp::protocol::{SftpHandle, Status, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha1::Digest;
 use std::{
@@ -94,7 +94,10 @@ pub async fn handle_extended(
             let file_name = if command == "check-file-name" {
                 request.file_name
             } else {
-                match sftp_session.handles.get(request.file_name.as_str()) {
+                match sftp_session
+                    .handles
+                    .get(&SftpHandle::from(&request.file_name))
+                {
                     Some(ServerHandle::File(handle)) => handle.path.to_string_lossy().to_string(),
                     _ => return Err(StatusCode::NoSuchFile),
                 }
@@ -724,7 +727,10 @@ pub async fn handle_extended(
                 return Err(StatusCode::PermissionDenied);
             }
 
-            let handle = match sftp_session.handles.get_mut(request.handle.as_str()) {
+            let handle = match sftp_session
+                .handles
+                .get_mut(&SftpHandle::from(&request.handle))
+            {
                 Some(ServerHandle::File(handle)) => handle,
                 _ => return Err(StatusCode::NoSuchFile),
             };
@@ -765,7 +771,10 @@ pub async fn handle_extended(
                 return Err(StatusCode::PermissionDenied);
             }
 
-            let handle = match sftp_session.handles.get_mut(request.handle.as_str()) {
+            let handle = match sftp_session
+                .handles
+                .get_mut(&SftpHandle::from(&request.handle))
+            {
                 Some(ServerHandle::File(handle)) => handle,
                 _ => return Err(StatusCode::NoSuchFile),
             };

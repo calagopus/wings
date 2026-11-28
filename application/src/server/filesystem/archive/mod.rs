@@ -563,6 +563,8 @@ pub struct Archive {
 
 impl Archive {
     pub const MAX_DIRECTORY_MTIME_ENTRIES: usize = 10_000_000;
+    pub const MAX_HARD_LINK_ENTRIES: usize = 1_000_000;
+    pub const MAX_HARD_LINK_PATH_BYTES: usize = 128 * 1024 * 1024;
 
     pub async fn open(server: crate::server::Server, path: PathBuf) -> Result<Self, anyhow::Error> {
         let mut file = server.filesystem.async_open(&path).await?;

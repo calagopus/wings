@@ -1,6 +1,10 @@
 use super::{InotifyServerNotifier, ModifiedPaths};
+use crate::server::filesystem::cap;
 use parking_lot::Mutex;
-use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+use rustix::fs::{
+    Mode, OFlags, ResolveFlags,
+    inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
@@ -299,16 +303,44 @@ impl InotifyManager {
         uuid: uuid::Uuid,
         root: &Path,
     ) -> Result<(), std::io::Error> {
+        let Some(base) = table
+            .lock()
+            .servers
+            .get(&uuid)
+            .map(|server| server.notifier.path.clone())
+        else {
+            return Ok(());
+        };
+        let base_dir = rustix::fs::open(
+            &base,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
         let mut stack = vec![root.to_path_buf()];
 
         while let Some(dir) = stack.pop() {
+            let Ok(relative) = dir.strip_prefix(&base) else {
+                continue;
+            };
+            let dir_fd = match Self::open_beneath(&base_dir, relative) {
+                Ok(dir_fd) => dir_fd,
+                Err(err) if dir == root => return Err(err.into()),
+                Err(_) => continue,
+            };
+            let dir_fd_path = cap::proc_fd_path(&dir_fd);
+
             {
                 let mut table = table.lock();
                 let Some(server) = table.servers.get(&uuid) else {
                     return Ok(());
                 };
 
-                match inotify::add_watch(fd, dir.as_path(), WATCH_FLAGS) {
+                // the magic link resolves to the opened directory, DONT_FOLLOW would watch the link
+                match inotify::add_watch(
+                    fd,
+                    &dir_fd_path,
+                    WATCH_FLAGS.difference(WatchFlags::DONT_FOLLOW),
+                ) {
                     Ok(wd) => table.insert_dir(wd, uuid, dir.clone()),
                     Err(rustix::io::Errno::NOSPC) => {
                         tracing::error!(
@@ -324,18 +356,51 @@ impl InotifyManager {
                 }
             }
 
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(entries) = std::fs::read_dir(&dir_fd_path) else {
                 continue;
             };
 
             for entry in entries.flatten() {
                 if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-                    stack.push(entry.path());
+                    stack.push(dir.join(entry.file_name()));
                 }
             }
         }
 
         Ok(())
+    }
+
+    fn open_beneath(base: &OwnedFd, relative: &Path) -> rustix::io::Result<OwnedFd> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let relative = if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        };
+
+        match rustix::fs::openat2(
+            base,
+            relative,
+            flags,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM | rustix::io::Errno::AGAIN) => {}
+            result => return result,
+        }
+
+        let mut dir = rustix::io::dup(base)?;
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(name) => {
+                    dir = rustix::fs::openat(&dir, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err(rustix::io::Errno::XDEV),
+            }
+        }
+
+        Ok(dir)
     }
 
     fn unwatch_tree(fd: &Arc<OwnedFd>, table: &WatchTable, uuid: uuid::Uuid, path: &Path) {

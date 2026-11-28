@@ -130,13 +130,14 @@ impl<'a> Patch<'a> {
             .filesystem
             .resolve_writable_fs_ignoring(server, root, ignored)
             .await;
-        let size_limit = server
-            .app_state
-            .config
-            .load()
-            .limits
-            .file_patch_size
-            .as_bytes();
+        let (size_limit, mut remaining) = {
+            let config = server.app_state.config.load();
+
+            (
+                config.limits.file_patch_size.as_bytes(),
+                config.limits.file_patch_total_size.as_bytes(),
+            )
+        };
 
         let mut changes = Vec::with_capacity(self.files.len());
         for patch in &self.files {
@@ -173,18 +174,24 @@ impl<'a> Patch<'a> {
                     }
 
                     let mut file = filesystem.async_read_file(source, None).await?;
-                    file.read_to_end_capped(size_limit).await?.ok_or_else(|| {
-                        PatchError::Failed(
-                            format!("{} is too large to patch", source.display()).into(),
-                        )
-                    })?
+                    file.read_to_end_capped(size_limit.min(remaining))
+                        .await?
+                        .ok_or_else(|| {
+                            PatchError::Failed(
+                                format!("{} is too large to patch", source.display()).into(),
+                            )
+                        })?
                 }
                 None => Vec::new(),
             };
+            remaining -= before.len() as u64;
 
-            let after = tokio::task::block_in_place(|| patch.apply(&before, size_limit)).map_err(
-                |err| PatchError::Failed(format!("failed to apply patch: {err}").into()),
-            )?;
+            let after =
+                tokio::task::block_in_place(|| patch.apply(&before, size_limit.min(remaining)))
+                    .map_err(|err| {
+                        PatchError::Failed(format!("failed to apply patch: {err}").into())
+                    })?;
+            remaining -= after.len() as u64;
 
             changes.push((patch, source, target, before, after));
         }

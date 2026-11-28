@@ -774,8 +774,17 @@ impl crate::server::configuration::ServerConfiguration {
             security_opt.push("no-new-privileges".to_string());
         }
         if config.docker.container_apply_seccomp {
+            let mut seccomp = crate::server::configuration::seccomp::Seccomp::default();
+            if config
+                .docker
+                .container_namespaces_whitelist
+                .contains(&self.uuid)
+            {
+                seccomp.allow_names(crate::server::configuration::seccomp::NAMESPACE_SYSCALLS);
+            }
+
             security_opt.push(
-                crate::server::configuration::seccomp::Seccomp::default()
+                seccomp
                     .remove_names(
                         &self.container.seccomp.remove_allowed,
                         crate::server::configuration::seccomp::Action::Allow,

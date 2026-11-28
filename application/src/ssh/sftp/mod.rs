@@ -11,7 +11,7 @@ use cap_std::fs::{Metadata, OpenOptions};
 use parking_lot::Mutex;
 use positioned_io::{ReadAt, WriteAt};
 use russh_sftp::protocol::{
-    Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
 };
 use serde_json::json;
 use std::{
@@ -73,7 +73,7 @@ pub struct SftpSession {
     pub user_uuid: uuid::Uuid,
 
     pub handle_id: u64,
-    pub handles: HashMap<compact_str::CompactString, ServerHandle>,
+    pub handles: HashMap<SftpHandle, ServerHandle>,
 }
 
 const PREFETCH_LIMIT: u64 = 32 * 1024;
@@ -171,11 +171,11 @@ impl SftpSession {
     }
 
     #[inline]
-    fn next_handle_id(&mut self) -> compact_str::CompactString {
+    fn next_handle_id(&mut self) -> SftpHandle {
         let id = self.handle_id;
         self.handle_id += 1;
 
-        compact_str::format_compact!("{id:x}")
+        SftpHandle::from(format!("{id:x}"))
     }
 
     #[inline]
@@ -292,8 +292,8 @@ impl russh_sftp::server::Handler for SftpSession {
         })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        if let Some(ServerHandle::File(handle)) = self.handles.remove(handle.as_str())
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        if let Some(ServerHandle::File(handle)) = self.handles.remove(&handle)
             && handle.diff_track
             && handle.diff_dirty
         {
@@ -353,23 +353,30 @@ impl russh_sftp::server::Handler for SftpSession {
             });
         }
 
-        if let Ok(path) = self.server.filesystem.async_canonicalize(&path).await {
-            Ok(Name {
-                id,
-                files: vec![File::dummy(format!("/{}", path.display()))],
-            })
-        } else {
-            Ok(Name {
-                id,
-                files: vec![File::dummy(format!(
-                    "/{}",
-                    self.server
-                        .filesystem
-                        .relative_path(Path::new(&path))
-                        .display()
-                ))],
-            })
+        if !self.allow_action() {
+            return Err(StatusCode::PermissionDenied);
         }
+
+        let mut resolved = self.server.filesystem.relative_path(Path::new(&path));
+
+        if let Ok(canonical) = self.server.filesystem.async_canonicalize(&path).await {
+            let file_type = match self.server.filesystem.async_metadata(&canonical).await {
+                Ok(metadata) => metadata.file_type().into(),
+                Err(_) => FileType::File,
+            };
+
+            if !self.async_is_ignored(&resolved, FileType::File).await
+                && !self.async_is_ignored(&resolved, FileType::Dir).await
+                && !self.async_is_ignored(&canonical, file_type).await
+            {
+                resolved = canonical;
+            }
+        }
+
+        Ok(Name {
+            id,
+            files: vec![File::dummy(format!("/{}", resolved.display()))],
+        })
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
@@ -430,18 +437,15 @@ impl russh_sftp::server::Handler for SftpSession {
             }),
         );
 
-        Ok(Handle {
-            id,
-            handle: handle.into(),
-        })
+        Ok(Handle { id, handle })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         if !self.allow_action() {
             return Err(StatusCode::PermissionDenied);
         }
 
-        let handle = match self.handles.get_mut(handle.as_str()) {
+        let handle = match self.handles.get_mut(&handle) {
             Some(ServerHandle::Dir(handle)) => handle,
             _ => return Err(StatusCode::NoSuchFile),
         };
@@ -976,14 +980,14 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         if !self.allow_action() {
             return Err(StatusCode::PermissionDenied);
         }
 
-        let handle = match self.handles.get_mut(handle.as_str()) {
+        let handle = match self.handles.get_mut(&handle) {
             Some(ServerHandle::File(handle)) => handle,
             _ => return Err(StatusCode::NoSuchFile),
         };
@@ -1035,13 +1039,13 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn fstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
     ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
         if !self.allow_action() {
             return Err(StatusCode::PermissionDenied);
         }
 
-        let handle = match self.handles.get(handle.as_str()) {
+        let handle = match self.handles.get(&handle) {
             Some(handle) => handle,
             None => return Err(StatusCode::NoSuchFile),
         };
@@ -1102,6 +1106,24 @@ impl russh_sftp::server::Handler for SftpSession {
 
         if !self.has_permission(Permission::FileRead) {
             return Err(StatusCode::PermissionDenied);
+        }
+
+        let path = self
+            .server
+            .filesystem
+            .async_canonicalize_parent(&path)
+            .await;
+
+        let link_metadata = match self.server.filesystem.async_symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(_) => return Err(StatusCode::NoSuchFile),
+        };
+
+        if self
+            .async_is_ignored(&path, link_metadata.file_type().into())
+            .await
+        {
+            return Err(StatusCode::NoSuchFile);
         }
 
         let path = match self.server.filesystem.async_read_link(&path).await {
@@ -1445,16 +1467,13 @@ impl russh_sftp::server::Handler for SftpSession {
             }),
         );
 
-        Ok(Handle {
-            id,
-            handle: handle.into(),
-        })
+        Ok(Handle { id, handle })
     }
 
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<russh_sftp::protocol::Data, Self::Error> {
@@ -1462,7 +1481,7 @@ impl russh_sftp::server::Handler for SftpSession {
             return Err(StatusCode::PermissionDenied);
         }
 
-        let handle = match self.handles.get_mut(handle.as_str()) {
+        let handle = match self.handles.get_mut(&handle) {
             Some(ServerHandle::File(handle)) => handle,
             _ => return Err(StatusCode::NoSuchFile),
         };
@@ -1505,7 +1524,7 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -1513,7 +1532,7 @@ impl russh_sftp::server::Handler for SftpSession {
             return Err(StatusCode::PermissionDenied);
         }
 
-        let handle = match self.handles.get_mut(handle.as_str()) {
+        let handle = match self.handles.get_mut(&handle) {
             Some(ServerHandle::File(handle)) => handle,
             _ => return Err(StatusCode::NoSuchFile),
         };

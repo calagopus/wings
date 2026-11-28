@@ -2,6 +2,28 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 const RAW_BASE_SECCOMP: &str = include_str!("../../../seccomp.min.json");
+
+pub const NAMESPACE_SYSCALLS: &[&str] = &[
+    "clone",
+    "clone3",
+    "unshare",
+    "setns",
+    "mount",
+    "umount",
+    "umount2",
+    "pivot_root",
+    "fsopen",
+    "fsmount",
+    "fsconfig",
+    "fspick",
+    "move_mount",
+    "open_tree",
+    "mount_setattr",
+    "keyctl",
+    "sethostname",
+    "setdomainname",
+];
+
 static BASE_SECCOMP: LazyLock<Seccomp> = LazyLock::new(|| {
     serde_json::from_str(RAW_BASE_SECCOMP)
         .expect("unable to deserialize base seccomp... how did you achieve this?")
@@ -56,7 +78,7 @@ pub struct Arg {
     op: Operator,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, Default)]
 pub struct Filter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     caps: Vec<compact_str::CompactString>,
@@ -117,6 +139,31 @@ impl Seccomp {
                 syscall.names.retain(|n| !names.contains(n));
             }
         }
+
+        self
+    }
+
+    pub fn allow_names(&mut self, names: &[&str]) -> &mut Self {
+        // libseccomp keeps the first unconditional rule for a syscall, so conflicting rules must go
+        for syscall in self.syscalls.iter_mut() {
+            if syscall.action != Action::Allow {
+                syscall.names.retain(|n| !names.contains(&n.as_str()));
+            }
+        }
+        self.syscalls
+            .retain(|syscall| !syscall.names.is_empty() || !syscall.name.is_empty());
+
+        self.syscalls.push(Syscall {
+            name: compact_str::CompactString::default(),
+            names: names.iter().map(|&name| name.into()).collect(),
+            action: Action::Allow,
+            args: None,
+            comment: compact_str::CompactString::default(),
+            includes: Filter::default(),
+            excludes: Filter::default(),
+            errno_ret: 0,
+            errno: compact_str::CompactString::default(),
+        });
 
         self
     }

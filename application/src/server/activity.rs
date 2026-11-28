@@ -102,6 +102,7 @@ pub struct Activity {
 }
 
 const CHANNEL_CAPACITY: usize = 5120;
+const MAX_COMMAND_LENGTH: usize = 4096;
 
 pub struct ActivityManager {
     sender: tokio::sync::mpsc::Sender<Activity>,
@@ -125,7 +126,18 @@ impl ActivityManager {
                     .await;
 
                     let mut batch: Vec<Activity> = std::mem::take(&mut leftover);
-                    let drained = receiver.recv_many(&mut batch, CHANNEL_CAPACITY).await;
+                    let drained = if batch.is_empty() {
+                        receiver.recv_many(&mut batch, CHANNEL_CAPACITY).await
+                    } else {
+                        let start = batch.len();
+                        while batch.len() - start < CHANNEL_CAPACITY
+                            && let Ok(activity) = receiver.try_recv()
+                        {
+                            batch.push(activity);
+                        }
+
+                        batch.len() - start
+                    };
 
                     if drained == 0 && batch.is_empty() {
                         break;
@@ -142,6 +154,15 @@ impl ActivityManager {
                         (merged, Vec::new())
                     };
                     leftover = rest;
+
+                    if leftover.len() > CHANNEL_CAPACITY {
+                        tracing::warn!(
+                            server = %server,
+                            "activity backlog full, dropping {} activities",
+                            leftover.len() - CHANNEL_CAPACITY
+                        );
+                        leftover.truncate(CHANNEL_CAPACITY);
+                    }
 
                     if to_send.is_empty() {
                         continue;
@@ -182,7 +203,17 @@ impl ActivityManager {
     }
 
     #[inline]
-    pub fn log_activity(&self, activity: Activity) {
+    pub fn log_activity(&self, mut activity: Activity) {
+        if activity.event == ActivityEvent::ConsoleCommand
+            && let Some(serde_json::Value::String(command)) = activity
+                .metadata
+                .as_mut()
+                .and_then(|metadata| metadata.get_mut("command"))
+        {
+            let length = crate::utils::slice_up_to(command, MAX_COMMAND_LENGTH).len();
+            command.truncate(length);
+        }
+
         if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.sender.try_send(activity)
         {
             tracing::warn!("activity channel full, dropping activity");

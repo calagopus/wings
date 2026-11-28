@@ -275,6 +275,9 @@ docker:
   # server UUIDs that won't receive the no-new-privileges security option (allowing to run sudo, etc.)
   container_no_new_privileges_whitelist: []
 
+  # server UUIDs whose containers may create namespaces and mounts (bubblewrap, chromium sandbox, nested containers)
+  container_namespaces_whitelist: []
+
   installer_limits:
     # how long in seconds to wait until an install container is considered failed, 0 means no limit
     timeout: 1800
