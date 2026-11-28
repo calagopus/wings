@@ -201,7 +201,7 @@ struct WslcProcessHandle {
     attach_stdin: bool,
 
     resource_usage: tokio::sync::watch::Sender<super::super::resources::ResourceUsage>,
-    publish_resource_usage: bool,
+    publish_resource_usage: super::PublishResourceUsage,
     console: Arc<Console>,
     output: parking_lot::Mutex<Option<(super::OutputSender, super::OutputSender)>>,
     stdin_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -222,7 +222,7 @@ impl WslcProcessHandle {
         app_config: &crate::config::Config,
         mut stats: tokio::sync::watch::Receiver<StatSamples>,
         status_tx: tokio::sync::mpsc::Sender<super::ProcessStatus>,
-        publish_resource_usage: bool,
+        publish_resource_usage: super::PublishResourceUsage,
         tty: bool,
         attach_stdin: bool,
     ) -> Self {
@@ -233,7 +233,7 @@ impl WslcProcessHandle {
             tokio::sync::broadcast::channel(app_config.load().system.websocket_log_count * 2);
 
         let resource_usage = server.resource_usage.clone();
-        if publish_resource_usage {
+        if publish_resource_usage != super::PublishResourceUsage::Disabled {
             let disk_bytes = server.filesystem.limiter_usage().await;
             resource_usage.send_modify(|usage| {
                 usage.wipe(server.state.get_state());
@@ -271,7 +271,7 @@ impl WslcProcessHandle {
             let server = server.clone();
 
             async move {
-                if !publish_resource_usage {
+                if publish_resource_usage == super::PublishResourceUsage::Disabled {
                     return;
                 }
 
@@ -284,7 +284,8 @@ impl WslcProcessHandle {
                         usage.disk_bytes = disk_bytes;
                         usage.state = state;
 
-                        if state != super::super::state::ServerState::Offline
+                        if (publish_resource_usage == super::PublishResourceUsage::Installer
+                            || state != super::super::state::ServerState::Offline)
                             && let Some(sample) = sample
                         {
                             usage.memory_bytes = sample.memory_bytes;
@@ -379,7 +380,7 @@ impl WslcProcessHandle {
 
                     let process_status = match state.status.as_str() {
                         "running" => {
-                            if publish_resource_usage
+                            if publish_resource_usage != super::PublishResourceUsage::Disabled
                                 && let Some(started_instant) = state.started_instant
                             {
                                 usage.send_modify(|usage| {
@@ -397,7 +398,7 @@ impl WslcProcessHandle {
                         "paused" => super::ProcessStatus::Paused,
                         _ if state.started_at.is_none() => continue,
                         _ => {
-                            if publish_resource_usage {
+                            if publish_resource_usage != super::PublishResourceUsage::Disabled {
                                 usage.send_if_modified(|usage| usage.started_at.take().is_some());
                             }
 
@@ -523,7 +524,7 @@ impl Drop for WslcProcessHandle {
         self.stats_task.abort();
         self.stdin_task.abort();
 
-        if self.publish_resource_usage
+        if self.publish_resource_usage != super::PublishResourceUsage::Disabled
             && let Some(server) = self.server.upgrade()
         {
             self.resource_usage.wipe(server.state.get_state());
@@ -870,7 +871,7 @@ impl WslcExecutor {
         &self,
         container: String,
         server: &super::super::Server,
-        publish_resource_usage: bool,
+        publish_resource_usage: super::PublishResourceUsage,
         interactive: bool,
     ) -> (Arc<WslcProcessHandle>, StatusReceiver) {
         let (status_tx, status_rx) = tokio::sync::mpsc::channel(1);
@@ -895,6 +896,7 @@ impl WslcExecutor {
         container: &str,
         container_type: &str,
         server: &super::super::Server,
+        publish_resource_usage: super::PublishResourceUsage,
     ) -> Result<(Arc<dyn super::ProcessHandle>, StatusReceiver), anyhow::Error> {
         if !self.cli.inspect(container).await?.is_some_and(|inspect| {
             inspect.state.status == "running"
@@ -905,7 +907,9 @@ impl WslcExecutor {
             ));
         }
 
-        let (handle, status_rx) = self.handle(container.to_string(), server, true, true).await;
+        let (handle, status_rx) = self
+            .handle(container.to_string(), server, publish_resource_usage, true)
+            .await;
         handle.connect_console(&["attach"]).await?;
 
         Ok((handle, status_rx))
@@ -1078,7 +1082,14 @@ impl super::ServerExecutor for WslcExecutor {
 
         self.create(args).await?;
 
-        let (handle, status_rx) = self.handle(container_name, server, true, true).await;
+        let (handle, status_rx) = self
+            .handle(
+                container_name,
+                server,
+                super::PublishResourceUsage::Server,
+                true,
+            )
+            .await;
 
         Ok((handle, status_rx))
     }
@@ -1089,7 +1100,13 @@ impl super::ServerExecutor for WslcExecutor {
     ) -> Result<(Arc<dyn super::ProcessHandle>, StatusReceiver), anyhow::Error> {
         let container_name = container_name(&self.app_config, server).await;
 
-        self.attach(&container_name, "server_process", server).await
+        self.attach(
+            &container_name,
+            "server_process",
+            server,
+            super::PublishResourceUsage::Server,
+        )
+        .await
     }
 
     async fn cleanup_server_process(
@@ -1168,7 +1185,14 @@ impl super::ServerExecutor for WslcExecutor {
             .await;
         self.create(args).await?;
 
-        let (handle, status_rx) = self.handle(container_name, server, true, true).await;
+        let (handle, status_rx) = self
+            .handle(
+                container_name,
+                server,
+                super::PublishResourceUsage::Installer,
+                true,
+            )
+            .await;
 
         Ok((handle, status_rx))
     }
@@ -1181,6 +1205,7 @@ impl super::ServerExecutor for WslcExecutor {
             &format!("{}_installer", server.uuid),
             "server_installer",
             server,
+            super::PublishResourceUsage::Installer,
         )
         .await
     }
@@ -1249,7 +1274,12 @@ impl super::ServerExecutor for WslcExecutor {
         }
 
         let (handle, status_rx) = self
-            .handle(container_name.clone(), server, false, false)
+            .handle(
+                container_name.clone(),
+                server,
+                super::PublishResourceUsage::Disabled,
+                false,
+            )
             .await;
 
         tokio::spawn({

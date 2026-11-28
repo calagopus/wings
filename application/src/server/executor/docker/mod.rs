@@ -1518,7 +1518,7 @@ struct DockerProcessHandle {
     firewall: Arc<dyn crate::server::firewall::FirewallBackend>,
 
     resource_usage: tokio::sync::watch::Sender<super::super::resources::ResourceUsage>,
-    publish_resource_usage: bool,
+    publish_resource_usage: super::PublishResourceUsage,
     bandwidth: Option<Arc<crate::server::bandwidth::Bandwidth>>,
     cfs_lock: Arc<tokio::sync::Mutex<()>>,
     boosted_limit_percent: Arc<AtomicU32>,
@@ -1541,7 +1541,7 @@ impl DockerProcessHandle {
         firewall: Arc<dyn crate::server::firewall::FirewallBackend>,
         stats_sampler: Arc<cgroup::StatsSampler>,
         status_tx: tokio::sync::mpsc::Sender<super::ProcessStatus>,
-        publish_resource_usage: bool,
+        publish_resource_usage: super::PublishResourceUsage,
         attach_stdin: bool,
         bandwidth: Option<Arc<crate::server::bandwidth::Bandwidth>>,
     ) -> Result<Self, anyhow::Error> {
@@ -1555,7 +1555,7 @@ impl DockerProcessHandle {
         >(app_config.load().system.websocket_log_count * 2);
 
         let resource_usage = server.resource_usage.clone();
-        if publish_resource_usage {
+        if publish_resource_usage != super::PublishResourceUsage::Disabled {
             let disk_bytes = server.filesystem.limiter_usage().await;
             resource_usage.send_modify(|usage| {
                 usage.wipe(server.state.get_state());
@@ -1612,7 +1612,7 @@ impl DockerProcessHandle {
         let stats_boosted_limit = Arc::clone(&boosted_limit_percent);
 
         let stats_task = tokio::spawn(async move {
-            if !publish_resource_usage {
+            if publish_resource_usage == super::PublishResourceUsage::Disabled {
                 return;
             }
 
@@ -1662,7 +1662,9 @@ impl DockerProcessHandle {
 
                 let disk_bytes = stats_server.filesystem.limiter_usage().await;
 
-                if stats_server.state.get_state() == super::super::state::ServerState::Offline {
+                if publish_resource_usage != super::PublishResourceUsage::Installer
+                    && stats_server.state.get_state() == super::super::state::ServerState::Offline
+                {
                     stats_usage.send_modify(|usage| {
                         usage.disk_bytes = disk_bytes;
                         usage.state = stats_server.state.get_state();
@@ -2059,7 +2061,7 @@ impl DockerProcessHandle {
 
                 let process_status = match state.status {
                     Some(bollard::plugin::ContainerStateStatusEnum::RUNNING) => {
-                        if publish_resource_usage
+                        if publish_resource_usage != super::PublishResourceUsage::Disabled
                             && let Some(started_instant) = state.started_instant
                         {
                             let limit = match state_boosted_limit.load(Ordering::Relaxed) {
@@ -2085,7 +2087,7 @@ impl DockerProcessHandle {
                         continue;
                     }
                     _ => {
-                        if publish_resource_usage {
+                        if publish_resource_usage != super::PublishResourceUsage::Disabled {
                             state_usage.send_if_modified(|usage| usage.started_at.take().is_some());
                         }
                         super::ProcessStatus::Stopped {
@@ -2550,7 +2552,7 @@ impl Drop for DockerProcessHandle {
         self.stats_task.abort();
         self.stdin_task.abort();
 
-        if self.publish_resource_usage
+        if self.publish_resource_usage != super::PublishResourceUsage::Disabled
             && let Some(server) = self.server.upgrade()
         {
             self.resource_usage.wipe(server.state.get_state());
@@ -3034,7 +3036,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Server,
                 true,
                 Some(Arc::clone(&self.bandwidth)),
             )
@@ -3090,7 +3092,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Server,
                 true,
                 Some(Arc::clone(&self.bandwidth)),
             )
@@ -3264,7 +3266,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Installer,
                 true,
                 None,
             )
@@ -3300,7 +3302,7 @@ impl super::ServerExecutor for DockerExecutor {
                 Arc::clone(&self.firewall),
                 Arc::clone(&self.stats_sampler),
                 status_tx,
-                true,
+                super::PublishResourceUsage::Installer,
                 true,
                 None,
             )
@@ -3455,7 +3457,7 @@ impl super::ServerExecutor for DockerExecutor {
             Arc::clone(&self.firewall),
             Arc::clone(&self.stats_sampler),
             status_tx,
-            false,
+            super::PublishResourceUsage::Disabled,
             false,
             None,
         )

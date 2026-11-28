@@ -101,6 +101,13 @@ pub struct UsedPort {
     pub server: Option<uuid::Uuid>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishResourceUsage {
+    Disabled,
+    Server,
+    Installer,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ProcessStatus {
     Running,
