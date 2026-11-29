@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use sha1::Digest;
 use std::{
     collections::{BTreeMap, HashSet},
-    io::Write,
     pin::Pin,
     str::FromStr,
     sync::{
@@ -493,9 +492,9 @@ impl BackupReceiver {
                     return Ok(());
                 }
 
-                if let Err(err) = file.flush() {
+                if let Err(err) = file.sync_all() {
                     tracing::error!(
-                        "failed to flush backup file {}: {err:#?}",
+                        "failed to sync backup file {}: {err:#?}",
                         file_name.display()
                     );
                     return Ok(());
@@ -603,7 +602,15 @@ impl BackupReceiver {
                 let stderr =
                     String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default()).into_owned();
 
-                if copy_result.is_ok() && status.as_ref().is_ok_and(|s| s.success()) {
+                let received = copy_result.is_ok() && status.as_ref().is_ok_and(|s| s.success());
+                let synced = received
+                    && std::process::Command::new("btrfs")
+                        .args(["filesystem", "sync"])
+                        .arg(&subvolume_path)
+                        .output()
+                        .is_ok_and(|output| output.status.success());
+
+                if synced {
                     self.received.uuids.push(uuid);
                     self.checksum = Some(hex::encode(reader.finish()));
 
@@ -651,7 +658,7 @@ impl BackupReceiver {
                     tracing::debug!("btrfs backup {uuid} received successfully");
                 } else {
                     tracing::error!(
-                        "failed to receive btrfs backup {uuid}: copy={copy_result:?}, status={status:?}, stderr={stderr}"
+                        "failed to receive btrfs backup {uuid}: copy={copy_result:?}, status={status:?}, synced={synced}, stderr={stderr}"
                     );
 
                     if std::fs::metadata(&subvolume_path).is_ok() {

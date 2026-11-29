@@ -90,6 +90,22 @@ impl CapFilesystem {
             .ok_or_else(|| std::io::Error::other("filesystem not initialized"))
     }
 
+    pub async fn async_sync_filesystem(&self) -> Result<(), std::io::Error> {
+        #[cfg(target_os = "linux")]
+        {
+            let inner = self.get_inner()?;
+
+            tokio::task::spawn_blocking(move || {
+                use std::os::fd::AsFd;
+
+                rustix::fs::syncfs(inner.as_fd())
+            })
+            .await??;
+        }
+
+        Ok(())
+    }
+
     #[inline]
     pub fn resolve_path(path: &Path) -> PathBuf {
         let mut result = PathBuf::new();

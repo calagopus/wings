@@ -1333,9 +1333,9 @@ impl Server {
                             }
                         }
 
-                        if server.suspended.load(Ordering::Relaxed) {
+                        if let Some(state) = server.locked_state() {
                             return Err(anyhow::anyhow!(
-                                "Server is in a locked state (suspended), cannot start the server."
+                                "Server is in a locked state ({state}), cannot start the server."
                             ));
                         }
 

@@ -249,6 +249,7 @@ mod post {
 
             async move {
                 let (guard, listener) = AbortGuard::new();
+                let cap_filesystem = (*server.filesystem).clone();
 
                 let handle = tokio::task::spawn_blocking(
                     move || -> Result<
@@ -474,6 +475,7 @@ mod post {
                 );
 
                 let backups = handle.await??;
+                cap_filesystem.async_sync_filesystem().await?;
 
                 drop(guard);
                 Ok(backups)

@@ -252,10 +252,8 @@ pub async fn create_itaf_distributed<W: Write + Send + 'static>(
 
             let metadata = match entry.metadata() {
                 Ok(m) => m,
-                Err(err) => {
-                    tracing::debug!(path = %full.display(), "skipping source while creating itaf archive, failed to read metadata: {err:#}");
-                    continue;
-                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
             };
 
             let meta = itaf_metadata(&metadata);
@@ -302,7 +300,8 @@ pub async fn create_itaf_distributed<W: Write + Send + 'static>(
 
                 archive.add_file(name, &meta, metadata.len(), &mut { reader })?;
                 progress.increment_files();
-            } else if let Ok(link_target) = filesystem.read_link_contents(full) {
+            } else if metadata.is_symlink() {
+                let link_target = filesystem.read_link_contents(full)?;
                 let dir_components = components.get_slice(..components.len().saturating_sub(1))?;
                 sync_dir_stack_with_meta(
                     &mut archive,
@@ -316,17 +315,18 @@ pub async fn create_itaf_distributed<W: Write + Send + 'static>(
                     continue;
                 };
                 let target = link_target.to_string_lossy();
-                if itaf::spec::validate_name(name).is_ok() {
-                    archive.add_symlink(
-                        name,
-                        &target,
-                        symlink_targets_dir(&filesystem, full),
-                        &meta,
-                    )?;
-                }
+                itaf::spec::validate_name(name)?;
+                archive.add_symlink(
+                    name,
+                    &target,
+                    symlink_targets_dir(&filesystem, full),
+                    &meta,
+                )?;
 
                 progress.increment_bytes(metadata.len());
                 progress.increment_files();
+            } else {
+                tracing::warn!(path = %full.display(), "skipping special file while creating itaf archive");
             }
         }
 

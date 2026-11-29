@@ -62,12 +62,15 @@ fn append_entry<W: Write>(
 
         archive.append_data(&mut header, relative, reader)?;
         progress.increment_files();
-    } else if let Ok(link_target) = filesystem.read_link_contents(path) {
+    } else if metadata.is_symlink() {
+        let link_target = filesystem.read_link_contents(path)?;
         header.set_entry_type(tar::EntryType::Symlink);
 
         archive.append_link(&mut header, relative, link_target)?;
         progress.increment_bytes(metadata.len());
         progress.increment_files();
+    } else {
+        tracing::warn!(path = %path.display(), "skipping special file while creating tar archive");
     }
 
     Ok(())
@@ -145,10 +148,8 @@ pub async fn create_tar_distributed<W: Write + Send + 'static>(
         while let Ok(entry) = sources.recv_blocking() {
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
-                Err(err) => {
-                    tracing::debug!(path = %entry.path.display(), "skipping source while creating tar archive, failed to read metadata: {err:#}");
-                    continue;
-                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
             };
 
             append_entry(

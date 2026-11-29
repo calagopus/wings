@@ -354,6 +354,16 @@ impl OutgoingServerTransfer {
                 return;
             }
 
+            if server.state.get_state() != super::state::ServerState::Offline {
+                tracing::error!(
+                    server = %server.uuid,
+                    "server is not offline after stopping, refusing to transfer"
+                );
+
+                Self::transfer_failure(&server).await;
+                return;
+            }
+
             Self::log(&server, "Preparing to stream server data to destination...");
             server
                 .websocket
@@ -367,9 +377,10 @@ impl OutgoingServerTransfer {
                 .ok();
 
             let (files_sender, files_receiver) = async_channel::bounded(512 * (1 + multiplex_streams));
+            let (walk_complete_sender, walk_complete) = tokio::sync::watch::channel(false);
 
             let (checksum_sender, checksum_receiver) = tokio::sync::oneshot::channel();
-            let (mut checksummed_reader, checksummed_writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
+            let (checksummed_reader, checksummed_writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
             let (reader, mut writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
 
             fn get_tar_archive_task(
@@ -420,8 +431,10 @@ impl OutgoingServerTransfer {
                 })
             }
 
-            let get_archive_task = |writer: crate::io::pipe::SyncPipeWriter| {
-                if archive_format.is_tar() {
+            let get_archive_task = |writer: crate::io::pipe::SyncPipeWriter,
+                                    signal: crate::io::fallible_reader::FallibleSignal|
+             -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send>> {
+                let archive_task = if archive_format.is_tar() {
                     get_tar_archive_task(
                         files_receiver.clone(),
                         Arc::clone(&bytes_archived),
@@ -448,10 +461,34 @@ impl OutgoingServerTransfer {
                             crc_enabled: false,
                         },
                     )
-                }
+                };
+
+                let mut walk_complete = walk_complete.clone();
+
+                Box::pin(async move {
+                    let result = async {
+                        archive_task.await?;
+                        walk_complete
+                            .wait_for(|complete| *complete)
+                            .await
+                            .map_err(|_| anyhow::anyhow!("file collection ended before every file was archived"))?;
+
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+
+                    match &result {
+                        Ok(()) => signal.succeed(),
+                        Err(err) => signal.fail(format!("{err:#}")),
+                    }
+
+                    result
+                })
             };
 
-            let archive_task = get_archive_task(checksummed_writer.into_sync());
+            let (mut checksummed_reader, archive_signal) =
+                crate::io::fallible_reader::FallibleReader::new_with_eof(checksummed_reader);
+            let archive_task = get_archive_task(checksummed_writer.into_sync(), archive_signal);
 
             let checksum_task = Box::pin({
                 let bytes_sent = Arc::clone(&bytes_sent);
@@ -488,14 +525,18 @@ impl OutgoingServerTransfer {
                     while let Some(entry) = walker.next_entry().await {
                         let entry = match entry {
                             Ok(entry) => entry,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                             Err(err) => {
-                                tracing::warn!(server = %server.uuid, "failed to read directory entry while transferring server: {err:#}");
-                                continue;
+                                return Err(anyhow::anyhow!(
+                                    "failed to read directory entry while transferring server: {err}"
+                                ));
                             }
                         };
 
                         files_sender.send(entry).await?;
                     }
+
+                    walk_complete_sender.send_replace(true);
 
                     Ok::<_, anyhow::Error>(())
                 }
@@ -880,10 +921,12 @@ impl OutgoingServerTransfer {
 
             for i in 0..multiplex_streams {
                 let (checksum_sender, checksum_receiver) = tokio::sync::oneshot::channel();
-                let (mut checksummed_reader, checksummed_writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
+                let (checksummed_reader, checksummed_writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
+                let (mut checksummed_reader, archive_signal) =
+                    crate::io::fallible_reader::FallibleReader::new_with_eof(checksummed_reader);
                 let (reader, mut writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
 
-                let archive_task = get_archive_task(checksummed_writer.into_sync());
+                let archive_task = get_archive_task(checksummed_writer.into_sync(), archive_signal);
 
                 let checksum_task = Box::pin({
                     let bytes_sent = Arc::clone(&bytes_sent);

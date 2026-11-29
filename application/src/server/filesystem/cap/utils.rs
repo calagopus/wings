@@ -78,6 +78,13 @@ impl From<rustix::fs::FileType> for FileType {
     }
 }
 
+fn entry_file_type(entry: &cap_std::fs::DirEntry) -> Result<FileType, std::io::Error> {
+    match entry.file_type().map_or(FileType::Unknown, FileType::from) {
+        FileType::Unknown => Ok(FileType::from(entry.metadata()?.file_type())),
+        file_type => Ok(file_type),
+    }
+}
+
 pub struct AsyncReadDir(
     pub Option<cap_std::fs::ReadDir>,
     pub Option<VecDeque<std::io::Result<cap_std::fs::DirEntry>>>,
@@ -341,7 +348,10 @@ impl AsyncWalkDir {
         'stack: while let Some((parent_path, read_dir, _)) = self.stack.last_mut() {
             match read_dir.next().await {
                 Some(Ok(entry)) => {
-                    let file_type = entry.file_type().map_or(FileType::Unknown, FileType::from);
+                    let file_type = match entry_file_type(&entry) {
+                        Ok(file_type) => file_type,
+                        Err(err) => return Some(Err(err)),
+                    };
                     let full_path = parent_path.join(entry.file_name());
 
                     let verdict = self.is_ignored.call_async(file_type, full_path).await;
@@ -546,7 +556,10 @@ impl WalkDir {
         'stack: while let Some((parent_path, read_dir, _)) = self.stack.last_mut() {
             match read_dir.next() {
                 Some(Ok(entry)) => {
-                    let file_type = entry.file_type().map_or(FileType::Unknown, FileType::from);
+                    let file_type = match entry_file_type(&entry) {
+                        Ok(file_type) => file_type,
+                        Err(err) => return Some(Err(err)),
+                    };
                     let full_path = parent_path.join(entry.file_name());
 
                     let verdict = (self.is_ignored)(file_type, full_path);
@@ -808,7 +821,10 @@ fn parallel_walk_visit<'scope, F>(
             Ok(entry) => entry,
             Err(err) => return context.error.fail(err.into()),
         };
-        let file_type = entry.file_type().map_or(FileType::Unknown, FileType::from);
+        let file_type = match entry_file_type(&entry) {
+            Ok(file_type) => file_type,
+            Err(err) => return context.error.fail(err.into()),
+        };
         let full_path = path.join(entry.file_name());
 
         let verdict = (context.is_ignored)(file_type, full_path);
