@@ -106,8 +106,8 @@ pub struct Syscall {
     comment: compact_str::CompactString,
     includes: Filter,
     excludes: Filter,
-    #[serde(default)]
-    errno_ret: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    errno_ret: Option<u32>,
     #[serde(default, skip_serializing_if = "compact_str::CompactString::is_empty")]
     errno: compact_str::CompactString,
 }
@@ -161,7 +161,7 @@ impl Seccomp {
             comment: compact_str::CompactString::default(),
             includes: Filter::default(),
             excludes: Filter::default(),
-            errno_ret: 0,
+            errno_ret: None,
             errno: compact_str::CompactString::default(),
         });
 
