@@ -129,7 +129,8 @@ mod get {
             memory: ResponseMemory {
                 total_bytes: sys.total_memory(),
                 free_bytes: sys.free_memory(),
-                used_bytes: sys.used_memory(),
+                used_bytes: crate::utils::system_memory_usage()
+                    .unwrap_or_else(|| sys.used_memory()),
                 used_bytes_process,
             },
             servers,

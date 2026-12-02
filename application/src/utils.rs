@@ -663,6 +663,59 @@ pub fn process_memory_usage() -> Option<u64> {
     None
 }
 
+#[cfg(target_os = "linux")]
+pub fn system_memory_usage() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+
+    let field = |name: &str| {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .and_then(|value| {
+                value
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+    };
+
+    let cached = (field("Cached")? + field("SReclaimable").unwrap_or(0))
+        .saturating_sub(field("Shmem").unwrap_or(0));
+
+    Some(
+        field("MemTotal")?
+            .saturating_sub(field("MemFree")?)
+            .saturating_sub(field("Buffers").unwrap_or(0))
+            .saturating_sub(cached)
+            * 1024,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn system_memory_usage() -> Option<u64> {
+    None
+}
+
+/// Returns `(total, used, available)` bytes, where used excludes blocks reserved for root
+/// and available is what unprivileged users can still write.
+#[cfg(unix)]
+pub fn disk_usage(path: &std::path::Path) -> Option<(u64, u64, u64)> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+
+    Some((
+        stat.f_blocks * stat.f_frsize,
+        stat.f_blocks.saturating_sub(stat.f_bfree) * stat.f_frsize,
+        stat.f_bavail * stat.f_frsize,
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn disk_usage(_path: &std::path::Path) -> Option<(u64, u64, u64)> {
+    None
+}
+
 pub fn next_aligned_instant(period: std::time::Duration) -> std::time::Instant {
     static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 

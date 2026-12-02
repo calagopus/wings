@@ -30,12 +30,14 @@ struct SystemNetworkStats {
 struct SystemMemoryStats {
     used: u64,
     used_process: u64,
+    available: u64,
     total: u64,
 }
 
 #[derive(ToSchema, Serialize, Default)]
 struct SystemDiskStats {
     used: u64,
+    available: u64,
     total: u64,
     read: u64,
     reading_rate: f64,
@@ -154,7 +156,9 @@ impl Default for StatsManager {
                     };
 
                     let total_memory = sys.total_memory();
-                    let used_memory = sys.used_memory();
+                    let available_memory = sys.available_memory();
+                    let used_memory =
+                        crate::utils::system_memory_usage().unwrap_or_else(|| sys.used_memory());
 
                     let disk = match disks.iter().find(|d| d.mount_point() == Path::new("/")) {
                         Some(d) => d,
@@ -163,8 +167,14 @@ impl Default for StatsManager {
                             None => continue,
                         },
                     };
-                    let total_disk_space = disk.total_space();
-                    let used_disk_space = disk.total_space() - disk.available_space();
+                    let (total_disk_space, used_disk_space, available_disk_space) =
+                        crate::utils::disk_usage(disk.mount_point()).unwrap_or_else(|| {
+                            (
+                                disk.total_space(),
+                                disk.total_space() - disk.available_space(),
+                                disk.available_space(),
+                            )
+                        });
                     let total_disk_read = disk.usage().total_read_bytes;
                     let disk_read_rate = disk.usage().read_bytes as f64;
                     let total_disk_write = disk.usage().total_written_bytes;
@@ -206,10 +216,12 @@ impl Default for StatsManager {
                             memory: SystemMemoryStats {
                                 used: used_memory,
                                 used_process: used_memory_process,
+                                available: available_memory,
                                 total: total_memory,
                             },
                             disk: SystemDiskStats {
                                 used: used_disk_space,
+                                available: available_disk_space,
                                 total: total_disk_space,
                                 read: total_disk_read,
                                 reading_rate: disk_read_rate,
