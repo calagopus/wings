@@ -1,10 +1,11 @@
 use crate::{
+    io::abort::AbortGuard,
     routes::{MimeCacheKey, MimeCacheValue},
     server::{
         filesystem::{
             ignore_list::IgnoreList,
             virtualfs::{
-                AsyncDirectoryStreamWalkFn, AsyncDirectoryWalkFn, IgnoreVerdict, IsIgnoredFn,
+                AsyncDirectoryStreamWalkFn, DirectoryWalkFn, IgnoreVerdict, IsIgnoredFn,
                 VirtualReadableFilesystem, VirtualWritableFilesystem,
             },
         },
@@ -20,7 +21,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
 };
@@ -52,15 +53,38 @@ pub mod virtualfs;
 #[derive(Default, Clone)]
 pub struct RequestIgnored(Option<IgnoreList>);
 
+type CompiledRequestLists = moka::sync::Cache<Vec<compact_str::CompactString>, IgnoreList>;
+
+static COMPILED_REQUEST_LISTS: LazyLock<CompiledRequestLists> = LazyLock::new(|| {
+    moka::sync::CacheBuilder::new(16 * 1024)
+        .weigher(|lines: &Vec<compact_str::CompactString>, _| {
+            lines
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum::<usize>()
+                .try_into()
+                .unwrap_or(u32::MAX)
+        })
+        .time_to_idle(std::time::Duration::from_mins(10))
+        .build()
+});
+
 impl RequestIgnored {
     /// Unlike [`IgnoreList::from_lines`], an unusable pattern is an error rather than
     /// a dropped line: a deny-list that compiles to nothing hides nothing.
-    pub fn compile<S: AsRef<str>>(patterns: &[S]) -> Result<Self, ignore::Error> {
+    pub fn compile<S: AsRef<str>>(patterns: &[S]) -> Result<Self, Arc<ignore::Error>> {
         if patterns.is_empty() {
             return Ok(Self(None));
         }
 
-        Ok(Self(Some(IgnoreList::try_from_lines(patterns)?)))
+        let lines: Vec<compact_str::CompactString> = patterns
+            .iter()
+            .map(|pattern| pattern.as_ref().into())
+            .collect();
+        let list = COMPILED_REQUEST_LISTS
+            .try_get_with_by_ref(&lines, || IgnoreList::try_from_lines(&lines))?;
+
+        Ok(Self(Some(list)))
     }
 
     pub fn from_list(list: IgnoreList) -> Self {
@@ -1173,34 +1197,40 @@ impl Filesystem {
             return (inner_path.to_path_buf(), archive_fs);
         }
 
-        let (mount_match, mounts, mut allowed) = {
-            let server_config = server.configuration.read().await;
-            if server_config.mounts.is_empty() {
-                (None, Vec::new(), None)
+        let (mount_match, mount_infos) = {
+            let mounts = server.configuration.read().await.mounts.clone();
+            if mounts.is_empty() {
+                (None, Vec::new())
             } else {
-                let mounts = server_config.mounts.clone();
                 let config = Arc::clone(&server.app_state.config);
                 let path = path.clone();
 
                 tokio::task::spawn_blocking(move || {
                     let mut allowed = None;
-                    let mount_match = Self::match_mount(&config, &mounts, &path, &mut allowed);
+                    let mount_match = Self::open_mount(&config, &mounts, &path, &mut allowed);
+                    let mount_infos = match &mount_match {
+                        Some((_, Ok(_))) => Vec::new(),
+                        _ => Self::mount_infos(&config, &mounts, &mut allowed),
+                    };
 
-                    (mount_match, mounts, allowed)
+                    (mount_match, mount_infos)
                 })
                 .await
                 .unwrap_or_default()
             }
         };
 
-        if let Some(MountMatch {
-            inner_path,
-            source_path,
-            read_only,
-            target,
-        }) = mount_match
+        if let Some((
+            MountMatch {
+                inner_path,
+                read_only,
+                target,
+                ..
+            },
+            cap_fs,
+        )) = mount_match
         {
-            match cap::CapFilesystem::new(&source_path).await {
+            match cap_fs {
                 Ok(cap_fs) => {
                     let fs = Self::mount_virtual_fs(server, cap_fs, read_only, &target, ignored);
 
@@ -1215,16 +1245,6 @@ impl Filesystem {
                 }
             }
         }
-
-        let mount_infos = if mounts.is_empty() {
-            Vec::new()
-        } else {
-            let config = Arc::clone(&server.app_state.config);
-
-            tokio::task::spawn_blocking(move || Self::mount_infos(&config, &mounts, &mut allowed))
-                .await
-                .unwrap_or_default()
-        };
 
         let mut fs = self.cap_filesystem.get_virtual(server.clone());
         fs.is_primary_server_fs = true;
@@ -1254,10 +1274,9 @@ impl Filesystem {
         let mut candidates: Vec<(usize, &crate::server::configuration::Mount, &Path)> = mounts
             .iter()
             .filter_map(|mount| {
-                let target = Path::new(mount.container_relative_target()?);
+                let target = Self::mount_target_holding(mount, path)?;
 
-                path.starts_with(target)
-                    .then(|| (target.components().count(), mount, target))
+                Some((target.components().count(), mount, target))
             })
             .collect();
         candidates.sort_by_key(|(depth, _, _)| std::cmp::Reverse(*depth));
@@ -1282,6 +1301,29 @@ impl Filesystem {
         }
 
         None
+    }
+
+    /// The target of `mount` relative to the container root, when it holds `path`.
+    fn mount_target_holding<'a>(
+        mount: &'a crate::server::configuration::Mount,
+        path: &Path,
+    ) -> Option<&'a Path> {
+        let target = Path::new(mount.container_relative_target()?);
+
+        path.starts_with(target).then_some(target)
+    }
+
+    /// [`Self::match_mount`] with its source opened. Blocking.
+    fn open_mount(
+        config: &crate::config::Config,
+        mounts: &[crate::server::configuration::Mount],
+        path: &Path,
+        allowed: &mut Option<crate::server::configuration::AllowedMounts>,
+    ) -> Option<(MountMatch, Result<cap::CapFilesystem, std::io::Error>)> {
+        let mount_match = Self::match_mount(config, mounts, path, allowed)?;
+        let cap_fs = cap::CapFilesystem::new_blocking(&mount_match.source_path);
+
+        Some((mount_match, cap_fs))
     }
 
     /// Every mount with a target inside the container root whose source resolves. Blocking.
@@ -1352,30 +1394,35 @@ impl Filesystem {
         let path = self.relative_path(path.as_ref());
 
         let mount_match = {
-            let server_config = server.configuration.read().await;
-            if server_config.mounts.is_empty() {
+            let mounts = server.configuration.read().await.mounts.clone();
+            if !mounts
+                .iter()
+                .any(|mount| Self::mount_target_holding(mount, &path).is_some())
+            {
                 None
             } else {
-                let mounts = server_config.mounts.clone();
                 let config = Arc::clone(&server.app_state.config);
                 let path = path.clone();
 
                 tokio::task::spawn_blocking(move || {
-                    Self::match_mount(&config, &mounts, &path, &mut None)
+                    Self::open_mount(&config, &mounts, &path, &mut None)
                 })
                 .await
                 .unwrap_or_default()
             }
         };
 
-        if let Some(MountMatch {
-            inner_path,
-            source_path,
-            read_only,
-            target,
-        }) = mount_match
+        if let Some((
+            MountMatch {
+                inner_path,
+                read_only,
+                target,
+                ..
+            },
+            cap_fs,
+        )) = mount_match
         {
-            match cap::CapFilesystem::new(&source_path).await {
+            match cap_fs {
                 Ok(cap_fs) => {
                     let fs =
                         Self::mount_virtual_fs(server, cap_fs, read_only, &target, request_ignored);
@@ -1726,8 +1773,110 @@ impl Filesystem {
                 && destination_filesystem.is_primary_server_fs()
                 && filesystem.backing_server().uuid == destination_filesystem.backing_server().uuid;
 
+            if quota_copy {
+                let (guard, listener) = AbortGuard::new();
+
+                let copy_entry = {
+                    let server = server.clone();
+                    let filesystem = filesystem.clone();
+                    let source_path = path.clone();
+                    let destination_filesystem = destination_filesystem.clone();
+                    let progress = progress.clone();
+
+                    move |entry: virtualfs::VirtualWalkEntry| {
+                        if listener.is_aborted() {
+                            return Err(anyhow::anyhow!("operation aborted"));
+                        }
+
+                        let metadata = match entry.source_metadata() {
+                            Some(metadata) => metadata.map(Into::into).map_err(Into::into),
+                            None => filesystem.symlink_metadata(&entry.path),
+                        };
+                        let metadata: virtualfs::FileMetadata = match metadata {
+                            Ok(metadata) => metadata,
+                            Err(err) => {
+                                tracing::debug!(
+                                    path = %entry.path.display(),
+                                    "skipping copy entry, failed to stat: {:?}",
+                                    err,
+                                );
+                                return Ok(());
+                            }
+                        };
+
+                        let path = entry.path;
+                        let Ok(relative_path) = path.strip_prefix(&source_path) else {
+                            tracing::debug!(
+                                path = %path.display(),
+                                source = %source_path.display(),
+                                "skipping copy entry, not under source path",
+                            );
+                            return Ok(());
+                        };
+                        let destination_path = destination_path.join(relative_path);
+
+                        if metadata.file_type.is_file() {
+                            if let Some(parent) = destination_path.parent() {
+                                destination_filesystem.create_dir_all(&parent, None)?;
+                            }
+
+                            destination_filesystem.quota_copy_from(
+                                &server,
+                                &path,
+                                &destination_path,
+                                Some(metadata.permissions),
+                                progress.clone_bytes().as_ref(),
+                                listener.clone(),
+                            )?;
+
+                            progress.increment_files();
+                        } else if metadata.file_type.is_dir() {
+                            destination_filesystem
+                                .create_dir_all(&destination_path, Some(metadata.permissions))?;
+
+                            progress.increment_bytes(metadata.size);
+                        } else if metadata.file_type.is_symlink()
+                            && let Ok(target) = filesystem.read_symlink(&path)
+                        {
+                            if let Some(parent) = destination_path.parent() {
+                                destination_filesystem.create_dir_all(&parent, None)?;
+                            }
+
+                            if let Err(err) =
+                                destination_filesystem.create_symlink(&target, &destination_path)
+                            {
+                                tracing::debug!(path = %destination_path.display(), "failed to create symlink from copy: {:?}", err);
+                            } else {
+                                progress.increment_files();
+                            }
+                        }
+
+                        Ok(())
+                    }
+                };
+
+                tokio::task::spawn_blocking({
+                    let filesystem = filesystem.clone();
+
+                    move || {
+                        filesystem
+                            .walk_dir(&path, ignored)?
+                            .run_multithreaded_batched(
+                                threads,
+                                1,
+                                None,
+                                DirectoryWalkFn::from(copy_entry),
+                            )
+                    }
+                })
+                .await??;
+
+                drop(guard);
+
+                return Ok(());
+            }
+
             let copy_entry = {
-                let server = server.clone();
                 let filesystem = filesystem.clone();
                 let source_path = Arc::new(path.clone());
                 let destination_path = Arc::new(destination_path);
@@ -1735,10 +1884,9 @@ impl Filesystem {
                 let progress = progress.clone();
 
                 move |entry: virtualfs::VirtualWalkEntry,
-                      stream: Option<virtualfs::AsyncReadableFileStream>| {
+                      stream: virtualfs::AsyncReadableFileStream| {
                     let path = entry.path;
 
-                    let server = server.clone();
                     let filesystem = filesystem.clone();
                     let source_path = Arc::clone(&source_path);
                     let destination_path = Arc::clone(&destination_path);
@@ -1778,29 +1926,17 @@ impl Filesystem {
                                     .await?;
                             }
 
-                            if let Some(stream) = stream {
-                                let mut reader = progress.async_counting_reader(stream);
+                            let mut reader = progress.async_counting_reader(stream);
 
-                                let mut writer = destination_filesystem
-                                    .async_create_file_with_permissions(
-                                        &destination_path,
-                                        Some(metadata.permissions),
-                                    )
-                                    .await?;
+                            let mut writer = destination_filesystem
+                                .async_create_file_with_permissions(
+                                    &destination_path,
+                                    Some(metadata.permissions),
+                                )
+                                .await?;
 
-                                crate::io::async_copy(&mut reader, &mut writer).await?;
-                                writer.shutdown().await?;
-                            } else {
-                                destination_filesystem
-                                    .async_quota_copy_from(
-                                        &server,
-                                        &path,
-                                        &destination_path,
-                                        Some(metadata.permissions),
-                                        progress.clone_bytes().as_ref(),
-                                    )
-                                    .await?;
-                            }
+                            crate::io::async_copy(&mut reader, &mut writer).await?;
+                            writer.shutdown().await?;
 
                             progress.increment_files();
                         } else if metadata.file_type.is_dir() {
@@ -1812,6 +1948,12 @@ impl Filesystem {
                         } else if metadata.file_type.is_symlink()
                             && let Ok(target) = filesystem.async_read_symlink(&path).await
                         {
+                            if let Some(parent) = destination_path.parent() {
+                                destination_filesystem
+                                    .async_create_dir_all(&parent, None)
+                                    .await?;
+                            }
+
                             if let Err(err) = destination_filesystem
                                 .async_create_symlink(&target, &destination_path)
                                 .await
@@ -1827,27 +1969,11 @@ impl Filesystem {
                 }
             };
 
-            if quota_copy {
-                filesystem
-                    .async_walk_dir(&path, ignored)
-                    .await?
-                    .run_multithreaded(
-                        threads,
-                        AsyncDirectoryWalkFn::from(move |entry| copy_entry(entry, None)),
-                    )
-                    .await?;
-            } else {
-                filesystem
-                    .async_walk_dir_stream(&path, ignored)
-                    .await?
-                    .run_multithreaded(
-                        threads,
-                        AsyncDirectoryStreamWalkFn::from(move |entry, stream| {
-                            copy_entry(entry, Some(stream))
-                        }),
-                    )
-                    .await?;
-            }
+            filesystem
+                .async_walk_dir_stream(&path, ignored)
+                .await?
+                .run_multithreaded(threads, AsyncDirectoryStreamWalkFn::from(copy_entry))
+                .await?;
         }
 
         Ok(())

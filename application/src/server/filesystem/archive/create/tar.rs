@@ -89,8 +89,9 @@ pub async fn create_tar<W: Write + Send + 'static>(
     let (_guard, listener) = AbortGuard::new();
 
     tokio::task::spawn_blocking(move || {
+        let writer = std::io::BufWriter::with_capacity(crate::FILE_STREAM_BUFFER_SIZE, destination);
         let writer = CompressionWriter::new(
-            destination,
+            writer,
             options.compression_type,
             options.compression_level,
             options.threads,
@@ -118,7 +119,12 @@ pub async fn create_tar<W: Write + Send + 'static>(
         )?;
 
         archive.finish()?;
-        let mut inner = archive.into_inner()?.into_inner().finish()?;
+        let mut inner = archive
+            .into_inner()?
+            .into_inner()
+            .finish()?
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
         inner.flush()?;
 
         Ok(inner)

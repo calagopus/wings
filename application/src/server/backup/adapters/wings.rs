@@ -2,6 +2,7 @@ use crate::{
     io::{
         SafeDigestExt,
         compression::{CompressionType, reader::AsyncCompressionReader, writer::CompressionWriter},
+        hash_writer::HashWriter,
         limited_reader::LimitedReader,
         limited_writer::LimitedWriter,
         range_reader::AsyncRangeReader,
@@ -185,6 +186,23 @@ impl WingsBackup {
         None
     }
 
+    async fn file_checksum(
+        path: &Path,
+    ) -> Result<sha2::digest::Output<sha2::Sha256>, anyhow::Error> {
+        let mut checksum_writer = sha2::Sha256::new();
+        let mut file = tokio::fs::File::open(path).await?;
+        let mut buffer = crate::io::mem_buffer(crate::FILE_STREAM_BUFFER_SIZE);
+
+        loop {
+            match file.read(&mut buffer).await? {
+                0 => break,
+                bytes_read => checksum_writer.safe_update(&buffer, bytes_read)?,
+            }
+        }
+
+        Ok(checksum_writer.finalize())
+    }
+
     #[inline]
     fn get_format_file_name(
         config: &crate::config::Config,
@@ -284,37 +302,38 @@ impl BackupStreamCreateExt for WingsBackup {
             .into_std()
             .await;
 
-        let write_result = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
-            let writer = LimitedWriter::new_with_bytes_per_second(file, write_limit);
+        let write_result = tokio::task::spawn_blocking(move || -> Result<_, anyhow::Error> {
+            let writer = LimitedWriter::new_with_bytes_per_second(
+                HashWriter::new_with_hasher(file, sha2::Sha256::new()),
+                write_limit,
+            );
             let mut writer =
                 CompressionWriter::new(writer, write_compression, compression_level, threads)?;
             let mut reader = tokio_util::io::SyncIoBridge::new(reader);
 
             crate::io::copy(&mut reader, &mut writer)?;
-            writer.finish()?.into_inner().sync_all()?;
+            let (file, checksum) = writer.finish()?.into_inner().finish();
+            file.sync_all()?;
 
-            Ok(())
+            Ok(checksum)
         })
         .await?;
 
-        if let Err(err) = write_result {
-            tokio::fs::remove_file(&part_file_name).await.ok();
+        let checksum = match write_result {
+            Ok(checksum) => checksum,
+            Err(err) => {
+                tokio::fs::remove_file(&part_file_name).await.ok();
 
-            return Err(err);
-        }
+                return Err(err);
+            }
+        };
 
         tokio::fs::rename(&part_file_name, &file_name).await?;
 
-        let mut checksum_writer = sha2::Sha256::new();
-        let mut file = tokio::fs::File::open(&file_name).await?;
-        let mut buffer = crate::io::mem_buffer(crate::FILE_STREAM_BUFFER_SIZE);
-
-        loop {
-            match file.read(&mut buffer).await? {
-                0 => break,
-                bytes_read => checksum_writer.safe_update(&buffer, bytes_read)?,
-            }
-        }
+        let checksum = match checksum {
+            Some(checksum) => checksum,
+            None => Self::file_checksum(&file_name).await?,
+        };
 
         let size = tokio::fs::metadata(&file_name).await?.len();
 
@@ -325,7 +344,7 @@ impl BackupStreamCreateExt for WingsBackup {
         }
 
         Ok(RawServerBackup {
-            checksum: hex::encode(checksum_writer.finalize()),
+            checksum: hex::encode(checksum),
             checksum_type: "sha256".into(),
             size,
             files: 0,
@@ -433,7 +452,7 @@ impl BackupCreateExt for WingsBackup {
             async move {
                 let sources = server.filesystem.async_read_dir_all(Path::new("")).await?;
                 let writer = LimitedWriter::new_with_bytes_per_second(
-                    file,
+                    HashWriter::new_with_hasher(file, sha2::Sha256::new()),
                     server
                         .app_state
                         .config
@@ -444,7 +463,7 @@ impl BackupCreateExt for WingsBackup {
                         .as_bytes(),
                 );
 
-                let file = crate::server::filesystem::archive::create::create_archive(
+                let writer = crate::server::filesystem::archive::create::create_archive(
                     server
                         .app_state
                         .config
@@ -477,24 +496,19 @@ impl BackupCreateExt for WingsBackup {
                 )
                 .await?;
 
-                tokio::task::spawn_blocking(move || file.into_inner().sync_all()).await??;
+                let (file, checksum) = writer.into_inner().finish();
+                tokio::task::spawn_blocking(move || file.sync_all()).await??;
 
-                Ok(())
+                Ok(checksum)
             }
         };
 
-        tokio::try_join!(total_task, archive_task)?;
+        let ((), checksum) = tokio::try_join!(total_task, archive_task)?;
 
-        let mut checksum_writer = sha2::Sha256::new();
-        let mut file = tokio::fs::File::open(&file_name).await?;
-        let mut buffer = crate::io::mem_buffer(crate::FILE_STREAM_BUFFER_SIZE);
-
-        loop {
-            match file.read(&mut buffer).await? {
-                0 => break,
-                bytes_read => checksum_writer.safe_update(&buffer, bytes_read)?,
-            }
-        }
+        let checksum = match checksum {
+            Some(checksum) => checksum,
+            None => Self::file_checksum(&file_name).await?,
+        };
 
         let size = tokio::fs::metadata(file_name).await?.len();
 
@@ -505,7 +519,7 @@ impl BackupCreateExt for WingsBackup {
         }
 
         Ok(RawServerBackup {
-            checksum: hex::encode(checksum_writer.finalize()),
+            checksum: hex::encode(checksum),
             checksum_type: "sha256".into(),
             size,
             files: progress

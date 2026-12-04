@@ -3,9 +3,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 mod post {
     use crate::{
+        io::abort::AbortGuard,
         response::{ApiResponse, ApiResponseResult},
         routes::{ApiError, GetState, api::servers::_server_::GetServer},
-        server::filesystem::virtualfs::{AsyncDirectoryWalkFn, VirtualWalkEntry},
+        server::filesystem::virtualfs::{DirectoryWalkFn, VirtualWalkEntry},
         utils::PortablePermissions,
     };
     use serde::{Deserialize, Serialize};
@@ -112,52 +113,54 @@ mod post {
                 if metadata.file_type.is_dir() && file.recursive {
                     let updated_count_arc = Arc::new(AtomicUsize::new(0));
 
+                    let (_guard, listener) = AbortGuard::new();
+
                     let walker = async {
-                        let mut walker = filesystem
-                            .async_walk_dir(&source, server.filesystem.get_ignored().into())
-                            .await?;
+                        tokio::task::spawn_blocking({
+                            let filesystem = filesystem.clone();
+                            let ignored = server.filesystem.get_ignored();
+                            let threads =
+                                state.config.load().system.check_permissions_on_boot_threads;
+                            let func = DirectoryWalkFn::from({
+                                let filesystem = filesystem.clone();
+                                let updated_count_arc = updated_count_arc.clone();
+                                let file_mode = PortablePermissions::from_mode_file(mode);
+                                let dir_mode = PortablePermissions::from_mode_dir(mode);
 
-                        walker
-                            .run_multithreaded(
-                                state.config.load().system.check_permissions_on_boot_threads,
-                                AsyncDirectoryWalkFn::from({
-                                    let filesystem = filesystem.clone();
-                                    let updated_count_arc = updated_count_arc.clone();
-                                    let file_mode = PortablePermissions::from_mode_file(mode);
-                                    let dir_mode = PortablePermissions::from_mode_dir(mode);
-
-                                    move |entry: VirtualWalkEntry| {
-                                        let file_type = entry.file_type;
-                                        let path = entry.path;
-
-                                        let filesystem = filesystem.clone();
-                                        let updated_count_arc = updated_count_arc.clone();
-
-                                        async move {
-                                            if !file_type.is_file() && !file_type.is_dir() {
-                                                return Ok(());
-                                            }
-
-                                            let mode = if file_type.is_dir() {
-                                                dir_mode
-                                            } else {
-                                                file_mode
-                                            };
-
-                                            if filesystem
-                                                .async_set_permissions(&path, file_type, mode)
-                                                .await
-                                                .is_ok()
-                                            {
-                                                updated_count_arc.fetch_add(1, Ordering::Relaxed);
-                                            }
-
-                                            Ok(())
-                                        }
+                                move |entry: VirtualWalkEntry| {
+                                    if listener.is_aborted() {
+                                        return Err(anyhow::anyhow!("operation aborted"));
                                     }
-                                }),
-                            )
-                            .await
+
+                                    let file_type = entry.file_type;
+                                    if !file_type.is_file() && !file_type.is_dir() {
+                                        return Ok(());
+                                    }
+
+                                    let mode = if file_type.is_dir() {
+                                        dir_mode
+                                    } else {
+                                        file_mode
+                                    };
+
+                                    if filesystem
+                                        .set_permissions(&entry.path, file_type, mode)
+                                        .is_ok()
+                                    {
+                                        updated_count_arc.fetch_add(1, Ordering::Relaxed);
+                                    }
+
+                                    Ok(())
+                                }
+                            });
+
+                            move || {
+                                filesystem
+                                    .walk_dir(&source, ignored.into())?
+                                    .run_multithreaded_filtered(threads, None, func)
+                            }
+                        })
+                        .await?
                     };
 
                     if let Err(err) = walker.await {

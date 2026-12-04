@@ -256,35 +256,6 @@ impl Deref for DirectoryWalkFn {
     }
 }
 
-type AsyncDirectoryWalkFnInner = dyn Fn(VirtualWalkEntry) -> futures::future::BoxFuture<'static, Result<(), anyhow::Error>>
-    + Send
-    + Sync
-    + 'static;
-
-#[derive(Clone)]
-pub struct AsyncDirectoryWalkFn(Arc<AsyncDirectoryWalkFnInner>);
-
-impl<
-    T: Fn(VirtualWalkEntry) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(), anyhow::Error>> + Send + 'static,
-> From<T> for AsyncDirectoryWalkFn
-{
-    fn from(f: T) -> Self {
-        Self(Arc::new(move |entry| {
-            let fut = f(entry);
-            Box::pin(fut)
-        }))
-    }
-}
-
-impl Deref for AsyncDirectoryWalkFn {
-    type Target = AsyncDirectoryWalkFnInner;
-
-    fn deref(&self) -> &Self::Target {
-        &*self.0
-    }
-}
-
 type DirectoryStreamWalkFnInner = dyn Fn(
         VirtualWalkEntry,
         AsyncReadableFileStream,

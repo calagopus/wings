@@ -392,6 +392,10 @@ mod post {
 
                                                         bytes_processed.fetch_add(metadata.size, Ordering::Relaxed);
                                                     } else if metadata.file_type.is_symlink() && let Ok(target) = filesystem.async_read_symlink(&source_path).await {
+                                                        if let Some(parent) = destination_path.parent() {
+                                                            destination_filesystem.async_create_dir_all(&parent, None).await?;
+                                                        }
+
                                                         if let Err(err) = destination_filesystem.async_create_symlink(&target, &destination_path).await {
                                                             tracing::debug!(path = %destination_path.display(), "failed to create symlink from copy: {:?}", err);
                                                         } else {

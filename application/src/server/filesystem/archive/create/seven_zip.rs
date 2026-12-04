@@ -26,6 +26,22 @@ pub struct Create7zOptions {
     pub threads: usize,
 }
 
+fn content_methods(level: u32, threads: u32, size: u64) -> Vec<EncoderConfiguration> {
+    let options = if size < u64::from(lzma_rust2::LzmaOptions::with_preset(level).dict_size) {
+        let mut options = Lzma2Options::from_level(level);
+        options.set_dictionary_size((size as u32).next_power_of_two());
+
+        options
+    } else {
+        Lzma2Options::from_level_mt(level, threads, 16 * 1024)
+    };
+
+    vec![
+        EncoderConfiguration::new(EncoderMethod::LZMA2)
+            .with_options(EncoderOptions::Lzma2(options)),
+    ]
+}
+
 pub async fn create_7z<W: Write + Seek + Send + 'static>(
     filesystem: crate::server::filesystem::cap::CapFilesystem,
     destination: W,
@@ -39,18 +55,11 @@ pub async fn create_7z<W: Write + Seek + Send + 'static>(
     let (_guard, listener) = AbortGuard::new();
 
     tokio::task::spawn_blocking(move || {
-        let writer = AbortWriter::new(destination, listener);
+        let writer = std::io::BufWriter::with_capacity(crate::FILE_STREAM_BUFFER_SIZE, destination);
+        let writer = AbortWriter::new(writer, listener);
         let mut archive = sevenz_rust2::ArchiveWriter::new(writer)?;
-
-        archive.set_content_methods(vec![
-            EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(EncoderOptions::Lzma2(
-                Lzma2Options::from_level_mt(
-                    options.compression_level.to_lzma2_level(),
-                    crate::threading::resolve_threads(options.threads) as u32,
-                    16 * 1024,
-                ),
-            )),
-        ]);
+        let level = options.compression_level.to_lzma2_level();
+        let threads = crate::threading::resolve_threads(options.threads) as u32;
 
         let mut directory_entries = chunked_vec::ChunkedVec::new();
 
@@ -92,6 +101,7 @@ pub async fn create_7z<W: Write + Seek + Send + 'static>(
                     entry.windows_attributes = seven_zip_attributes(FileType::File, mode);
                     entry.size = metadata.len();
 
+                    archive.set_content_methods(content_methods(level, threads, entry.size));
                     archive.push_archive_entry(entry, Some(reader))?;
                     progress.increment_files();
                 } else if let Ok(link_target) = filesystem.read_link_contents(path) {
@@ -111,6 +121,7 @@ pub async fn create_7z<W: Write + Seek + Send + 'static>(
                     entry.windows_attributes = seven_zip_attributes(FileType::Symlink, mode);
                     entry.size = target.len() as u64;
 
+                    archive.set_content_methods(content_methods(level, threads, entry.size));
                     archive.push_archive_entry(entry, Some(target.as_bytes()))?;
                     progress.increment_bytes(metadata.len());
                     progress.increment_files();
@@ -137,7 +148,11 @@ pub async fn create_7z<W: Write + Seek + Send + 'static>(
             archive.push_archive_entry(entry, None::<&[u8]>)?;
         }
 
-        let mut inner = archive.finish()?.into_inner();
+        let mut inner = archive
+            .finish()?
+            .into_inner()
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
         inner.flush()?;
 
         Ok(inner)

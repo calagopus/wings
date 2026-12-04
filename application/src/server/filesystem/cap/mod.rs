@@ -34,17 +34,16 @@ pub struct CapFilesystem {
 
 impl CapFilesystem {
     pub async fn new(base_path: &Path) -> Result<Self, std::io::Error> {
-        let base_path: Arc<Path> = Arc::from(base_path);
+        let base_path = base_path.to_path_buf();
 
-        let inner = tokio::task::spawn_blocking({
-            let base_path = base_path.clone();
+        tokio::task::spawn_blocking(move || Self::new_blocking(&base_path)).await?
+    }
 
-            move || cap_std::fs::Dir::open_ambient_dir(&*base_path, cap_std::ambient_authority())
-        })
-        .await??;
+    pub fn new_blocking(base_path: &Path) -> Result<Self, std::io::Error> {
+        let inner = cap_std::fs::Dir::open_ambient_dir(base_path, cap_std::ambient_authority())?;
 
         Ok(Self {
-            base_path,
+            base_path: Arc::from(base_path),
             inner: Arc::new(ArcSwapOption::new(Some(Arc::new(inner)))),
         })
     }
@@ -96,9 +95,19 @@ impl CapFilesystem {
             let inner = self.get_inner()?;
 
             tokio::task::spawn_blocking(move || {
+                use cap_std::fs::OpenOptionsExt;
                 use std::os::fd::AsFd;
 
-                rustix::fs::syncfs(inner.as_fd())
+                // the root dir is an O_PATH fd, which syncfs rejects with EBADF
+                let dir = inner.open_with(
+                    ".",
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32),
+                )?;
+                rustix::fs::syncfs(dir.as_fd())?;
+
+                Ok::<_, std::io::Error>(())
             })
             .await??;
         }
@@ -1258,7 +1267,8 @@ impl CapFilesystem {
         let mut writer = destination_server
             .filesystem
             .open_with(&destination_path, destination_options)?;
-        if !writer.metadata()?.is_file() {
+        let writer_metadata = writer.metadata()?;
+        if !writer_metadata.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "Destination path exists and is not a file",
@@ -1278,7 +1288,9 @@ impl CapFilesystem {
                 Err(err) => std::io::Error::other(err),
             });
         }
-        writer.set_len(0)?;
+        if writer_metadata.len() > 0 {
+            writer.set_len(0)?;
+        }
         destination_server.filesystem.chown_file(&writer)?;
         if let Some(permissions) = permissions {
             writer.apply_permissions(permissions)?;

@@ -10,7 +10,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct IgnoreList {
-    matcher: ignore::gitignore::Gitignore,
+    matcher: Arc<ignore::gitignore::Gitignore>,
     descend: Arc<[DescendRule]>,
     descend_all: bool,
 }
@@ -52,7 +52,7 @@ impl IgnoreList {
 
     pub fn empty() -> Self {
         Self {
-            matcher: ignore::gitignore::Gitignore::empty(),
+            matcher: Arc::new(ignore::gitignore::Gitignore::empty()),
             descend: Arc::new([]),
             descend_all: false,
         }
@@ -251,7 +251,7 @@ impl IgnoreListBuilder {
 
     pub fn build(self) -> Result<IgnoreList, ignore::Error> {
         Ok(IgnoreList {
-            matcher: self.builder.build()?,
+            matcher: Arc::new(self.builder.build()?),
             descend: self.descend.into(),
             descend_all: self.descend_all,
         })

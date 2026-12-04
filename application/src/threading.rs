@@ -7,6 +7,7 @@ use std::sync::{
 pub const WALK_IN_FLIGHT_LIMIT: usize = 4096;
 pub const WALK_BATCH_SIZE: usize = 32;
 pub const WALK_BATCHES_IN_FLIGHT: usize = WALK_IN_FLIGHT_LIMIT / WALK_BATCH_SIZE;
+pub const VIRTUAL_WALK_IN_FLIGHT_ENTRIES: usize = 256;
 
 /// Resolves a configured thread count, treating 0 as every available core.
 pub fn resolve_threads(threads: usize) -> usize {

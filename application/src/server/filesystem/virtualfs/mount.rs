@@ -1,7 +1,7 @@
 use super::{
-    AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead, ByteRange,
-    CheckedDirectoryListing, DirectoryListing, FileMetadata, FileRead, IsIgnoredFn,
-    VirtualReadableFilesystem, cap::VirtualCapFilesystem, read_dir_checked,
+    AsyncDirectoryStreamWalk, AsyncFileRead, ByteRange, CheckedDirectoryListing, DirectoryListing,
+    FileMetadata, FileRead, IsIgnoredFn, VirtualReadableFilesystem, cap::VirtualCapFilesystem,
+    read_dir_checked,
 };
 use crate::{
     io::compression::CompressionLevel,
@@ -420,14 +420,6 @@ impl VirtualReadableFilesystem for VirtualMountFilesystem {
     ) -> Result<Box<dyn DirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
         self.inner.walk_dir(path, is_ignored)
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        self.inner.async_walk_dir(path, is_ignored).await
-    }
-
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),

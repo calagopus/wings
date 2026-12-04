@@ -14,8 +14,8 @@ use crate::{
         encode_mode,
         usage::SpaceDelta,
         virtualfs::{
-            AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead, AsyncReadableFileStream,
-            ByteRange, DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IsIgnoredFn,
+            AsyncDirectoryStreamWalk, AsyncFileRead, AsyncReadableFileStream, ByteRange,
+            DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IsIgnoredFn,
             VirtualReadableFilesystem,
         },
     },
@@ -87,6 +87,7 @@ pub struct VirtualZipArchive {
     pub mime_cache: moka::sync::Cache<usize, MimeCacheValue>,
     pub sizes: Arc<crate::server::filesystem::usage::DiskUsage>,
     pub indices: Arc<HashMap<PathBuf, usize>>,
+    pub children: Arc<HashMap<PathBuf, Vec<usize>>>,
 }
 
 impl VirtualZipArchive {
@@ -97,6 +98,7 @@ impl VirtualZipArchive {
     ) -> Self {
         let mut sizes = crate::server::filesystem::usage::DiskUsage::default();
         let mut indices = HashMap::with_capacity(archive.len());
+        let mut children: HashMap<PathBuf, Vec<usize>> = HashMap::new();
 
         for i in 0..archive.len() {
             let Ok(entry) = archive.by_index_data(i) else {
@@ -118,6 +120,7 @@ impl VirtualZipArchive {
                 let parent = name.parent().unwrap_or(Path::new(""));
                 let delta = SpaceDelta::new(entry.size() as i64, entry.compressed_size() as i64);
                 sizes.update_size(parent, delta);
+                children.entry(parent.to_path_buf()).or_default().push(i);
             }
         }
 
@@ -128,6 +131,7 @@ impl VirtualZipArchive {
             mime_cache: moka::sync::Cache::new(10240),
             sizes: Arc::new(sizes),
             indices: Arc::new(indices),
+            children: Arc::new(children),
         }
     }
 
@@ -487,6 +491,7 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
         let mime_cache = self.mime_cache.clone();
         let sizes = self.sizes.clone();
         let indices = self.indices.clone();
+        let children = self.children.clone();
         let path = path.as_ref().to_path_buf();
 
         let entries =
@@ -536,23 +541,10 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
                     }
                 }
 
-                let path_len = path.components().count();
-                for i in 0..archive.len() {
-                    let entry = archive.by_index_data(i)?;
-                    if entry.is_dir() {
+                for &i in children.get(&path).into_iter().flatten() {
+                    let Some(name) = archive.by_index_data(i)?.enclosed_name() else {
                         continue;
-                    }
-                    let name = match entry.enclosed_name() {
-                        Some(name) => name,
-                        None => continue,
                     };
-
-                    if !name.starts_with(&path) || name == path {
-                        continue;
-                    }
-                    if name.components().count() != path_len + 1 {
-                        continue;
-                    }
 
                     let entry = archive.by_index_raw(i)?;
                     let file_type = Self::zip_entry_to_file_type(&entry);
@@ -694,60 +686,6 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
             is_ignored,
         }))
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        struct IgnoreAsyncWalkDir {
-            path: PathBuf,
-            archive: zip::ZipArchive<MultiReader>,
-            current_index: usize,
-            is_ignored: IsIgnoredFn,
-        }
-
-        #[async_trait::async_trait]
-        impl AsyncDirectoryWalk for IgnoreAsyncWalkDir {
-            async fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>> {
-                while self.current_index < self.archive.len() {
-                    let index = self.current_index;
-                    self.current_index += 1;
-                    let Ok(entry) = self.archive.by_index_raw(index) else {
-                        continue;
-                    };
-
-                    let name = match entry.enclosed_name() {
-                        Some(name) => name.to_path_buf(),
-                        None => continue,
-                    };
-
-                    if !name.starts_with(&self.path) || name == self.path {
-                        continue;
-                    }
-
-                    let file_type = VirtualZipArchive::zip_entry_to_file_type(&entry);
-
-                    if let Some(name) = self
-                        .is_ignored
-                        .call_async(file_type, name.to_path_buf())
-                        .await
-                        .keep()
-                    {
-                        return Some(Ok((file_type, name)));
-                    }
-                }
-                None
-            }
-        }
-
-        Ok(Box::new(IgnoreAsyncWalkDir {
-            path: path.as_ref().to_path_buf(),
-            archive: self.archive.clone(),
-            current_index: 0,
-            is_ignored,
-        }))
-    }
-
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),

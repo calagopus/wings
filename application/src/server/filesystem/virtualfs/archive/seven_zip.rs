@@ -14,8 +14,8 @@ use crate::{
         encode_mode,
         usage::SpaceDelta,
         virtualfs::{
-            AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead, AsyncReadableFileStream,
-            ByteRange, DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IsIgnoredFn,
+            AsyncDirectoryStreamWalk, AsyncFileRead, AsyncReadableFileStream, ByteRange,
+            DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IsIgnoredFn,
             VirtualReadableFilesystem,
         },
     },
@@ -69,6 +69,8 @@ pub struct VirtualSevenZipArchive {
     pub mime_cache: moka::sync::Cache<usize, MimeCacheValue>,
     pub reader: MultiReader,
     pub sizes: Arc<crate::server::filesystem::usage::DiskUsage>,
+    pub indices: Arc<HashMap<PathBuf, usize>>,
+    pub children: Arc<HashMap<PathBuf, Vec<usize>>>,
 }
 
 impl VirtualSevenZipArchive {
@@ -79,16 +81,24 @@ impl VirtualSevenZipArchive {
         reader: MultiReader,
     ) -> Self {
         let mut sizes = crate::server::filesystem::usage::DiskUsage::default();
+        let mut indices = HashMap::with_capacity(archive.files.len());
+        let mut children: HashMap<PathBuf, Vec<usize>> = HashMap::new();
 
-        for entry in archive.files.iter() {
+        for (i, entry) in archive.files.iter().enumerate() {
             let name = Path::new(entry.name());
             let delta = SpaceDelta::new(entry.size as i64, entry.compressed_size as i64);
+
+            indices.entry(name.to_path_buf()).or_insert(i);
 
             if entry.is_directory() {
                 sizes.update_size(name, delta);
             } else {
                 let parent = name.parent().unwrap_or(Path::new(""));
                 sizes.update_size(parent, delta);
+
+                if !name.as_os_str().is_empty() {
+                    children.entry(parent.to_path_buf()).or_default().push(i);
+                }
             }
         }
 
@@ -99,6 +109,8 @@ impl VirtualSevenZipArchive {
             mime_cache: moka::sync::Cache::new(10240),
             reader,
             sizes: Arc::new(sizes),
+            indices: Arc::new(indices),
+            children: Arc::new(children),
         }
     }
 
@@ -207,14 +219,7 @@ impl VirtualSevenZipArchive {
         } else if entry.size() == 0 {
             MimeCacheValue::text()
         } else {
-            let mut buffer = [0; 64];
-            let buffer = if reader.read_uninterrupted(&mut buffer).is_err() {
-                None
-            } else {
-                Some(&buffer[..])
-            };
-
-            let detected_mime = crate::utils::detect_mime_type(path, buffer);
+            let detected_mime = Self::sniff_mime(path, reader);
 
             mime_cache.insert(entry_index, detected_mime);
             detected_mime
@@ -279,29 +284,26 @@ impl VirtualSevenZipArchive {
         entry_index: usize,
         mut func: impl FnMut(&mut dyn Read) -> Result<(), sevenz_rust2::Error>,
     ) -> Result<(), sevenz_rust2::Error> {
-        let entry = archive
-            .files
-            .get(entry_index)
-            .ok_or(sevenz_rust2::Error::Other(
+        if archive.files.get(entry_index).is_none() {
+            return Err(sevenz_rust2::Error::Other(
                 "7z archive entry not found".into(),
-            ))?;
+            ));
+        }
         let Some(Some(block_index)) = archive.stream_map.file_block_index.get(entry_index) else {
             return func(&mut std::io::empty());
         };
 
-        let password = sevenz_rust2::Password::empty();
         let mut found = false;
-        sevenz_rust2::BlockDecoder::new(1, *block_index, archive, &password, reader)
-            .for_each_entries(&mut |block_entry, block_reader| {
-                if block_entry.name() != entry.name() {
-                    return Ok(true);
-                }
+        Self::for_each_block_entry(archive, reader, *block_index, |index, _, block_reader| {
+            if index != entry_index {
+                return Ok(true);
+            }
 
-                found = true;
-                func(block_reader)?;
+            found = true;
+            func(block_reader)?;
 
-                Ok(false)
-            })?;
+            Ok(false)
+        })?;
 
         if !found {
             return Err(sevenz_rust2::Error::Other(
@@ -312,15 +314,171 @@ impl VirtualSevenZipArchive {
         Ok(())
     }
 
-    fn find_entry<'a>(
+    fn for_each_block_entry(
+        archive: &sevenz_rust2::Archive,
+        reader: &mut MultiReader,
+        block_index: usize,
+        mut func: impl FnMut(
+            usize,
+            &sevenz_rust2::ArchiveEntry,
+            &mut dyn Read,
+        ) -> Result<bool, sevenz_rust2::Error>,
+    ) -> Result<(), sevenz_rust2::Error> {
+        let Some(mut entry_index) = archive
+            .stream_map
+            .block_first_file_index
+            .get(block_index)
+            .copied()
+        else {
+            return Ok(());
+        };
+
+        let password = sevenz_rust2::Password::empty();
+        sevenz_rust2::BlockDecoder::new(1, block_index, archive, &password, reader)
+            .for_each_entries(&mut |entry, entry_reader| {
+                let index = entry_index;
+                entry_index += 1;
+
+                func(index, entry, entry_reader)
+            })?;
+
+        Ok(())
+    }
+
+    fn select_entries<'a>(
         archive: &'a sevenz_rust2::Archive,
         path: &Path,
-    ) -> Option<(usize, &'a sevenz_rust2::ArchiveEntry)> {
-        archive
-            .files
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| Path::new(entry.name()) == path)
+        is_ignored: &IsIgnoredFn,
+    ) -> Vec<(usize, &'a Path)> {
+        let mut entries = Vec::new();
+
+        for (i, entry) in archive.files.iter().enumerate() {
+            let name = match Path::new(entry.name()).strip_prefix(path) {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
+
+            if name.components().count() == 0 {
+                continue;
+            }
+
+            if (is_ignored)(
+                Self::seven_zip_entry_to_file_type(entry),
+                name.to_path_buf(),
+            )
+            .keep()
+            .is_none()
+            {
+                continue;
+            }
+
+            entries.push((i, name));
+        }
+
+        entries
+    }
+
+    fn for_each_entry<T>(
+        archive: &sevenz_rust2::Archive,
+        reader: &mut MultiReader,
+        entries: &[(usize, T)],
+        mut func: impl FnMut(
+            usize,
+            &sevenz_rust2::ArchiveEntry,
+            &T,
+            &mut dyn Read,
+        ) -> Result<(), anyhow::Error>,
+    ) -> Result<(), anyhow::Error> {
+        let block_of = |index: usize| {
+            archive
+                .stream_map
+                .file_block_index
+                .get(index)
+                .copied()
+                .flatten()
+        };
+
+        let mut rest = entries;
+        while let Some(((index, value), tail)) = rest.split_first() {
+            let Some(block_index) = block_of(*index) else {
+                if let Some(entry) = archive.files.get(*index) {
+                    func(*index, entry, value, &mut std::io::empty())?;
+                }
+                rest = tail;
+                continue;
+            };
+
+            let run = rest
+                .iter()
+                .take_while(|(index, _)| block_of(*index) == Some(block_index))
+                .count();
+            let (block_entries, tail) = rest.split_at(run);
+            let streamed = block_entries
+                .iter()
+                .rposition(|(index, _)| {
+                    archive
+                        .files
+                        .get(*index)
+                        .is_some_and(|entry| entry.has_stream())
+                })
+                .map_or(0, |last| last + 1);
+            let (block_entries, trailing) = block_entries.split_at(streamed);
+
+            if !block_entries.is_empty() {
+                let mut pending = block_entries.iter().peekable();
+                let mut result = Ok(());
+
+                Self::for_each_block_entry(
+                    archive,
+                    reader,
+                    block_index,
+                    |entry_index, entry, entry_reader| {
+                        if let Some((_, value)) =
+                            pending.next_if(|(index, _)| *index == entry_index)
+                        {
+                            result = func(entry_index, entry, value, entry_reader);
+                            if result.is_err() {
+                                return Ok(false);
+                            }
+                        }
+
+                        Ok(pending.peek().is_some())
+                    },
+                )?;
+                result?;
+
+                if pending.peek().is_some() {
+                    return Err(anyhow::anyhow!("7z archive entry missing from its block"));
+                }
+            }
+
+            for (index, value) in trailing {
+                if let Some(entry) = archive.files.get(*index) {
+                    func(*index, entry, value, &mut std::io::empty())?;
+                }
+            }
+
+            rest = tail;
+        }
+
+        Ok(())
+    }
+
+    fn sniff_mime(path: &Path, reader: &mut dyn Read) -> MimeCacheValue {
+        let mut buffer = [0; 64];
+        let buffer = if reader.read_uninterrupted(&mut buffer).is_err() {
+            None
+        } else {
+            Some(&buffer[..])
+        };
+
+        crate::utils::detect_mime_type(path, buffer)
+    }
+
+    fn find_entry(&self, path: &Path) -> Option<(usize, &sevenz_rust2::ArchiveEntry)> {
+        let index = *self.indices.get(path)?;
+
+        Some((index, self.archive.files.get(index)?))
     }
 }
 
@@ -346,13 +504,7 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
             });
         }
 
-        let entry = self
-            .archive
-            .files
-            .iter()
-            .find(|entry| Path::new(entry.name()) == path_ref);
-
-        if let Some(entry) = entry {
+        if let Some((_, entry)) = self.find_entry(path_ref) {
             return Ok(FileMetadata {
                 file_type: Self::seven_zip_entry_to_file_type(entry),
                 permissions: if entry.is_directory() {
@@ -416,14 +568,12 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
         let sizes = self.sizes.clone();
         let mut reader = self.reader.clone();
         let path = path.as_ref().to_path_buf();
+        let index = self.indices.get(&path).copied();
 
         let entry =
             tokio::task::spawn_blocking(move || -> Result<DirectoryEntry, anyhow::Error> {
-                let found = archive
-                    .files
-                    .iter()
-                    .enumerate()
-                    .find(|(_, entry)| Path::new(entry.name()) == path);
+                let found =
+                    index.and_then(|index| archive.files.get(index).map(|entry| (index, entry)));
 
                 let (entry_index, entry) = match found {
                     Some(v) => v,
@@ -485,14 +635,7 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
     ) -> Result<DirectoryEntry, anyhow::Error> {
         let path = path.as_ref();
 
-        let found = self
-            .archive
-            .files
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| Path::new(entry.name()) == path);
-
-        let (entry_index, entry) = match found {
+        let (entry_index, entry) = match self.find_entry(path) {
             Some(v) => v,
             None => {
                 if Self::is_virtual_directory(&self.sizes, path) {
@@ -542,6 +685,8 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
         let mime_cache = self.mime_cache.clone();
         let mut reader = self.reader.clone();
         let sizes = self.sizes.clone();
+        let indices = self.indices.clone();
+        let children = self.children.clone();
         let path = path.as_ref().to_path_buf();
 
         let entries =
@@ -569,11 +714,9 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                             continue;
                         };
 
-                        let real_entry = archive
-                            .files
-                            .iter()
-                            .enumerate()
-                            .find(|(_, e)| Path::new(e.name()) == filtered_path);
+                        let real_entry = indices.get(&filtered_path).and_then(|&index| {
+                            archive.files.get(index).map(|entry| (index, entry))
+                        });
 
                         directory_entries.push(DirItem::Dir {
                             path: filtered_path,
@@ -582,20 +725,12 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                     }
                 }
 
-                let path_len = path.components().count();
-                for (i, entry) in archive.files.iter().enumerate() {
-                    if entry.is_directory() {
+                for &i in children.get(&path).into_iter().flatten() {
+                    let Some(entry) = archive.files.get(i) else {
                         continue;
-                    }
+                    };
 
                     let name = Path::new(entry.name());
-                    if !name.starts_with(&path) || name == path {
-                        continue;
-                    }
-                    if name.components().count() != path_len + 1 {
-                        continue;
-                    }
-
                     let file_type = Self::seven_zip_entry_to_file_type(entry);
                     if (is_ignored)(file_type, name.to_path_buf())
                         .reachable(file_type)
@@ -651,7 +786,6 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                 other_entries.sort_unstable_by(|a, b| a.1.cmp_sort(b.1, sort));
 
                 let total_entries = directory_entries.len() + other_entries.len();
-                let mut entries = Vec::new();
 
                 let merged = directory_entries.into_iter().chain(
                     other_entries
@@ -666,101 +800,84 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                     merged.collect()
                 };
 
-                for item in target_entries {
-                    match item {
-                        DirItem::Dir {
-                            real_entry: Some((entry_index, archive_entry)),
-                            ..
-                        } => {
-                            entries.push(Self::seven_zip_entry_to_directory_entry(
+                let mut unsniffed: Vec<(usize, usize)> = target_entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, item)| match item {
+                        DirItem::File { index, entry }
+                            if entry.size() != 0
+                                && !mime_cache.contains_key(index)
+                                && !seven_zip_entry_is_symlink(entry) =>
+                        {
+                            Some((*index, slot))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                unsniffed.sort_unstable();
+
+                let mut entries: Vec<Option<DirectoryEntry>> = Vec::new();
+                entries.resize_with(target_entries.len(), || None);
+
+                Self::for_each_entry(
+                    &archive,
+                    &mut reader,
+                    &unsniffed,
+                    |entry_index, entry, slot, entry_reader| {
+                        if let Some(directory_entry) = entries.get_mut(*slot) {
+                            *directory_entry = Some(Self::seven_zip_entry_to_directory_entry(
                                 &archive_created,
-                                Path::new(archive_entry.name()),
+                                Path::new(entry.name()),
                                 entry_index,
                                 &mime_cache,
                                 &sizes,
                                 None,
-                                archive_entry,
-                                &mut std::io::empty(),
+                                entry,
+                                entry_reader,
                             ));
                         }
-                        DirItem::Dir {
-                            path: dir_path,
-                            real_entry: None,
-                        } => {
-                            entries.push(Self::virtual_directory_entry(
-                                &archive_created,
-                                &dir_path,
-                                &sizes,
-                            ));
-                        }
-                        DirItem::File {
-                            index: entry_index,
-                            entry: archive_entry,
-                        } => {
-                            let entry_path = Path::new(archive_entry.name());
-                            let needs_read = !mime_cache.contains_key(&entry_index)
-                                && !seven_zip_entry_is_symlink(archive_entry);
 
-                            match archive.stream_map.file_block_index.get(entry_index) {
-                                Some(Some(block_index)) if needs_read => {
-                                    let password = sevenz_rust2::Password::empty();
-                                    let folder = sevenz_rust2::BlockDecoder::new(
-                                        1,
-                                        *block_index,
-                                        &archive,
-                                        &password,
-                                        &mut reader,
-                                    );
+                        Ok(())
+                    },
+                )?;
 
-                                    let mut entry_processed = false;
-                                    folder.for_each_entries(&mut |entry, reader| {
-                                        let p = entry.name();
-                                        if p != archive_entry.name() {
-                                            std::io::copy(reader, &mut std::io::sink())?;
-                                            return Ok(true);
-                                        }
-
-                                        entries.push(Self::seven_zip_entry_to_directory_entry(
-                                            &archive_created,
-                                            entry_path,
-                                            entry_index,
-                                            &mime_cache,
-                                            &sizes,
-                                            None,
-                                            archive_entry,
-                                            reader,
-                                        ));
-                                        entry_processed = true;
-                                        Ok(false)
-                                    })?;
-
-                                    if !entry_processed {
-                                        entries.push(Self::seven_zip_entry_to_directory_entry(
-                                            &archive_created,
-                                            entry_path,
-                                            entry_index,
-                                            &mime_cache,
-                                            &sizes,
-                                            None,
-                                            archive_entry,
-                                            &mut std::io::empty(),
-                                        ));
-                                    }
-                                }
-                                _ => entries.push(Self::seven_zip_entry_to_directory_entry(
-                                    &archive_created,
-                                    entry_path,
-                                    entry_index,
-                                    &mime_cache,
-                                    &sizes,
-                                    None,
-                                    archive_entry,
-                                    &mut std::io::empty(),
-                                )),
-                            };
-                        }
-                    }
-                }
+                let entries = target_entries
+                    .into_iter()
+                    .zip(entries)
+                    .map(|(item, directory_entry)| match (item, directory_entry) {
+                        (_, Some(directory_entry)) => directory_entry,
+                        (
+                            DirItem::Dir {
+                                real_entry: Some((entry_index, archive_entry)),
+                                ..
+                            },
+                            None,
+                        )
+                        | (
+                            DirItem::File {
+                                index: entry_index,
+                                entry: archive_entry,
+                            },
+                            None,
+                        ) => Self::seven_zip_entry_to_directory_entry(
+                            &archive_created,
+                            Path::new(archive_entry.name()),
+                            entry_index,
+                            &mime_cache,
+                            &sizes,
+                            None,
+                            archive_entry,
+                            &mut std::io::empty(),
+                        ),
+                        (
+                            DirItem::Dir {
+                                path: dir_path,
+                                real_entry: None,
+                            },
+                            None,
+                        ) => Self::virtual_directory_entry(&archive_created, &dir_path, &sizes),
+                    })
+                    .collect();
 
                 Ok(DirectoryListing {
                     total_entries,
@@ -813,54 +930,6 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
             is_ignored,
         }))
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        struct AsyncIgnoreWalkDir {
-            path: PathBuf,
-            archive: Arc<sevenz_rust2::Archive>,
-            current_index: usize,
-            is_ignored: IsIgnoredFn,
-        }
-
-        #[async_trait::async_trait]
-        impl AsyncDirectoryWalk for AsyncIgnoreWalkDir {
-            async fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>> {
-                while self.current_index < self.archive.files.len() {
-                    let entry = self.archive.files.get(self.current_index)?;
-                    self.current_index += 1;
-
-                    let name = Path::new(entry.name());
-
-                    if !name.starts_with(&self.path) || name == self.path {
-                        continue;
-                    }
-
-                    let file_type = VirtualSevenZipArchive::seven_zip_entry_to_file_type(entry);
-
-                    if let Some(name) = self
-                        .is_ignored
-                        .call_async(file_type, name.to_path_buf())
-                        .await
-                        .keep()
-                    {
-                        return Some(Ok((file_type, name)));
-                    }
-                }
-                None
-            }
-        }
-
-        Ok(Box::new(AsyncIgnoreWalkDir {
-            path: path.as_ref().to_path_buf(),
-            archive: self.archive.clone(),
-            current_index: 0,
-            is_ignored,
-        }))
-    }
-
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),
@@ -1007,14 +1076,8 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
     ) -> Result<FileRead, anyhow::Error> {
         let archive = self.archive.clone();
         let mut reader = self.reader.clone();
-        let path = path.as_ref().to_path_buf();
 
-        let (entry_index, size) = match archive
-            .files
-            .iter()
-            .enumerate()
-            .find(|f| Path::new(f.1.name()) == path)
-        {
+        let (entry_index, size) = match self.find_entry(path.as_ref()) {
             Some((i, entry)) => (i, entry.size),
             None => return Err(anyhow::anyhow!("7z archive entry not found")),
         };
@@ -1090,14 +1153,8 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
     ) -> Result<AsyncFileRead, anyhow::Error> {
         let archive = self.archive.clone();
         let mut reader = self.reader.clone();
-        let path = path.as_ref().to_path_buf();
 
-        let (entry_index, size) = match archive
-            .files
-            .iter()
-            .enumerate()
-            .find(|f| Path::new(f.1.name()) == path)
-        {
+        let (entry_index, size) = match self.find_entry(path.as_ref()) {
             Some((i, entry)) => (i, entry.size),
             None => return Err(anyhow::anyhow!("7z archive entry not found")),
         };
@@ -1129,7 +1186,7 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
         &self,
         path: &(dyn AsRef<Path> + Send + Sync),
     ) -> Result<PathBuf, anyhow::Error> {
-        let Some((entry_index, entry)) = Self::find_entry(&self.archive, path.as_ref()) else {
+        let Some((entry_index, entry)) = self.find_entry(path.as_ref()) else {
             return Err(anyhow::anyhow!("7z archive entry not found"));
         };
         if !seven_zip_entry_is_symlink(entry) {
@@ -1184,88 +1241,55 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                     let mut zip = zip::ZipWriter::new_stream(writer);
 
                     let mut read_buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
-                    for (i, entry) in archive.files.iter().enumerate() {
-                        let name = match Path::new(entry.name()).strip_prefix(&path) {
-                            Ok(name) => name,
-                            Err(_) => continue,
-                        };
+                    let entries =
+                        VirtualSevenZipArchive::select_entries(&archive, &path, &is_ignored);
+                    VirtualSevenZipArchive::for_each_entry(
+                        &archive,
+                        &mut reader,
+                        &entries,
+                        |_, entry, name, entry_reader| {
+                            let mut zip_options: zip::write::FileOptions<'_, '_, ()> =
+                                zip::write::FileOptions::default()
+                                    .compression_level(Some(
+                                        compression_level.to_deflate_level() as i64
+                                    ))
+                                    .unix_permissions(VirtualSevenZipArchive::seven_zip_entry_mode(
+                                        entry,
+                                    ))
+                                    .large_file(true);
 
-                        if name.components().count() == 0 {
-                            continue;
-                        }
+                            if entry.has_last_modified_date {
+                                let mtime: chrono::DateTime<chrono::Utc> = chrono::DateTime::from(
+                                    std::time::SystemTime::from(entry.last_modified_date),
+                                );
 
-                        if (is_ignored)(
-                            VirtualSevenZipArchive::seven_zip_entry_to_file_type(entry),
-                            name.to_path_buf(),
-                        )
-                        .keep()
-                        .is_none()
-                        {
-                            continue;
-                        }
-
-                        let mut zip_options: zip::write::FileOptions<'_, '_, ()> =
-                            zip::write::FileOptions::default()
-                                .compression_level(
-                                    Some(compression_level.to_deflate_level() as i64),
-                                )
-                                .unix_permissions(VirtualSevenZipArchive::seven_zip_entry_mode(
-                                    entry,
-                                ))
-                                .large_file(true);
-
-                        if entry.has_last_modified_date {
-                            let mtime: chrono::DateTime<chrono::Utc> = chrono::DateTime::from(
-                                std::time::SystemTime::from(entry.last_modified_date),
-                            );
-
-                            if let Some(mtime) =
-                                crate::server::filesystem::archive::zip_datetime(mtime)
-                            {
-                                zip_options = zip_options.last_modified_time(mtime);
+                                if let Some(mtime) =
+                                    crate::server::filesystem::archive::zip_datetime(mtime)
+                                {
+                                    zip_options = zip_options.last_modified_time(mtime);
+                                }
                             }
-                        }
 
-                        if entry.is_directory() {
-                            zip.add_directory(name.to_string_lossy(), zip_options)?;
-                        } else if seven_zip_entry_is_symlink(entry) {
-                            let mut target = String::new();
-                            VirtualSevenZipArchive::read_entry(
-                                &archive,
-                                &mut reader,
-                                i,
-                                |entry_reader| {
-                                    target = zip_entry_read_symlink_target(entry_reader)?;
+                            if entry.is_directory() {
+                                zip.add_directory(name.to_string_lossy(), zip_options)?;
+                            } else if seven_zip_entry_is_symlink(entry) {
+                                let target = zip_entry_read_symlink_target(entry_reader)?;
 
-                                    Ok(())
-                                },
-                            )?;
+                                zip.add_symlink(name.to_string_lossy(), target, zip_options)?;
+                                progress.increment_files();
+                            } else {
+                                zip.start_file(name.to_string_lossy(), zip_options)?;
 
-                            zip.add_symlink(name.to_string_lossy(), target, zip_options)?;
-                            progress.increment_files();
-                        } else {
-                            zip.start_file(name.to_string_lossy(), zip_options)?;
+                                progress.increment_files();
 
-                            progress.increment_files();
+                                crate::io::copy_shared(&mut read_buffer, entry_reader, &mut zip)?;
 
-                            VirtualSevenZipArchive::read_entry(
-                                &archive,
-                                &mut reader,
-                                i,
-                                |entry_reader| {
-                                    crate::io::copy_shared(
-                                        &mut read_buffer,
-                                        entry_reader,
-                                        &mut zip,
-                                    )?;
+                                progress.increment_bytes(entry.size);
+                            }
 
-                                    Ok(())
-                                },
-                            )?;
-
-                            progress.increment_bytes(entry.size);
-                        }
-                    }
+                            Ok(())
+                        },
+                    )?;
 
                     let mut inner = zip.finish()?.into_inner();
                     inner.flush()?;
@@ -1291,77 +1315,49 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                     let mut tar = tar::Builder::new(writer);
                     tar.mode(tar::HeaderMode::Complete);
 
-                    for (i, entry) in archive.files.iter().enumerate() {
-                        let name = match Path::new(entry.name()).strip_prefix(&path) {
-                            Ok(name) => name,
-                            Err(_) => continue,
-                        };
+                    let entries =
+                        VirtualSevenZipArchive::select_entries(&archive, &path, &is_ignored);
+                    VirtualSevenZipArchive::for_each_entry(
+                        &archive,
+                        &mut reader,
+                        &entries,
+                        |_, entry, name, entry_reader| {
+                            let mut entry_header = tar::Header::new_gnu();
+                            entry_header.set_size(0);
+                            entry_header
+                                .set_mode(VirtualSevenZipArchive::seven_zip_entry_mode(entry));
+                            if entry.has_last_modified_date {
+                                entry_header.set_mtime(
+                                    std::time::SystemTime::from(entry.last_modified_date)
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs(),
+                                );
+                            }
 
-                        if name.components().count() == 0 {
-                            continue;
-                        }
+                            if entry.is_directory() {
+                                entry_header.set_entry_type(tar::EntryType::Directory);
 
-                        if (is_ignored)(
-                            VirtualSevenZipArchive::seven_zip_entry_to_file_type(entry),
-                            name.to_path_buf(),
-                        )
-                        .keep()
-                        .is_none()
-                        {
-                            continue;
-                        }
+                                tar.append_data(&mut entry_header, name, std::io::empty())?;
+                            } else if seven_zip_entry_is_symlink(entry) {
+                                let target = zip_entry_read_symlink_target(entry_reader)?;
 
-                        let mut entry_header = tar::Header::new_gnu();
-                        entry_header.set_size(0);
-                        entry_header.set_mode(VirtualSevenZipArchive::seven_zip_entry_mode(entry));
-                        if entry.has_last_modified_date {
-                            entry_header.set_mtime(
-                                std::time::SystemTime::from(entry.last_modified_date)
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs(),
-                            );
-                        }
+                                entry_header.set_entry_type(tar::EntryType::Symlink);
+                                tar.append_link(&mut entry_header, name, target)?;
+                                progress.increment_files();
+                            } else {
+                                entry_header.set_entry_type(tar::EntryType::Regular);
+                                entry_header.set_size(entry.size);
 
-                        if entry.is_directory() {
-                            entry_header.set_entry_type(tar::EntryType::Directory);
+                                progress.increment_files();
 
-                            tar.append_data(&mut entry_header, name, std::io::empty())?;
-                        } else if seven_zip_entry_is_symlink(entry) {
-                            let mut target = String::new();
-                            VirtualSevenZipArchive::read_entry(
-                                &archive,
-                                &mut reader,
-                                i,
-                                |entry_reader| {
-                                    target = zip_entry_read_symlink_target(entry_reader)?;
+                                let reader = progress.counting_reader(entry_reader);
+                                tar.append_data(&mut entry_header, name, reader)?;
+                            }
 
-                                    Ok(())
-                                },
-                            )?;
-
-                            entry_header.set_entry_type(tar::EntryType::Symlink);
-                            tar.append_link(&mut entry_header, name, target)?;
-                            progress.increment_files();
-                        } else {
-                            entry_header.set_entry_type(tar::EntryType::Regular);
-                            entry_header.set_size(entry.size);
-
-                            progress.increment_files();
-
-                            VirtualSevenZipArchive::read_entry(
-                                &archive,
-                                &mut reader,
-                                i,
-                                |entry_reader| {
-                                    let reader = progress.counting_reader(entry_reader);
-                                    tar.append_data(&mut entry_header, name, reader)?;
-
-                                    Ok(())
-                                },
-                            )?;
-                        }
-                    }
+                            Ok(())
+                        },
+                    )?;
 
                     tar.finish()?;
                     let mut inner = tar.into_inner()?.finish()?;

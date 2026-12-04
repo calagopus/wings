@@ -9,8 +9,7 @@ use crate::{
 };
 use axum::http::{HeaderMap, HeaderValue};
 pub use functions::{
-    AsyncDirectoryStreamWalkFn, AsyncDirectoryWalkFn, DirectoryWalkFilterFn, DirectoryWalkFn,
-    IgnoreVerdict, IsIgnoredFn,
+    AsyncDirectoryStreamWalkFn, DirectoryWalkFilterFn, DirectoryWalkFn, IgnoreVerdict, IsIgnoredFn,
 };
 use std::{
     ops::Bound,
@@ -399,13 +398,26 @@ pub trait DirectoryWalk {
         filter: Option<DirectoryWalkFilterFn>,
         func: DirectoryWalkFn,
     ) -> Result<(), anyhow::Error> {
+        self.run_multithreaded_batched(threads, crate::threading::WALK_BATCH_SIZE, filter, func)
+    }
+
+    fn run_multithreaded_batched(
+        &mut self,
+        threads: usize,
+        batch_size: usize,
+        filter: Option<DirectoryWalkFilterFn>,
+        func: DirectoryWalkFn,
+    ) -> Result<(), anyhow::Error> {
+        let batch_size = batch_size.max(1);
         let pool = crate::threading::build_pool(threads)?;
         let error = Arc::new(crate::threading::SharedError::new());
-        let in_flight =
-            crate::threading::InFlightLimit::new(crate::threading::WALK_BATCHES_IN_FLIGHT);
+        let in_flight = crate::threading::InFlightLimit::new(
+            (crate::threading::resolve_threads(threads) * 4)
+                .min(crate::threading::VIRTUAL_WALK_IN_FLIGHT_ENTRIES / batch_size),
+        );
 
         pool.in_place_scope(|scope| {
-            let mut batch = Vec::with_capacity(crate::threading::WALK_BATCH_SIZE);
+            let mut batch = Vec::with_capacity(batch_size);
 
             while let Some(entry) = self.next_walk_entry() {
                 match entry {
@@ -421,14 +433,11 @@ pub trait DirectoryWalk {
                         }
 
                         batch.push(entry);
-                        if batch.len() < crate::threading::WALK_BATCH_SIZE {
+                        if batch.len() < batch_size {
                             continue;
                         }
 
-                        let batch = std::mem::replace(
-                            &mut batch,
-                            Vec::with_capacity(crate::threading::WALK_BATCH_SIZE),
-                        );
+                        let batch = std::mem::replace(&mut batch, Vec::with_capacity(batch_size));
                         let permit = in_flight.acquire();
 
                         crate::threading::spawn_walk_batch(
@@ -479,69 +488,6 @@ pub trait DirectoryWalk {
         func: DirectoryWalkFn,
     ) -> Result<(), anyhow::Error> {
         self.run_multithreaded_filtered(threads, filter, func)
-    }
-}
-
-#[async_trait::async_trait]
-pub trait AsyncDirectoryWalk {
-    async fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>>;
-
-    async fn next_walk_entry(&mut self) -> Option<Result<VirtualWalkEntry, anyhow::Error>> {
-        Some(
-            self.next_entry()
-                .await?
-                .map(|(file_type, path)| VirtualWalkEntry::new(file_type, path)),
-        )
-    }
-
-    async fn run_multithreaded(
-        &mut self,
-        threads: usize,
-        func: AsyncDirectoryWalkFn,
-    ) -> Result<(), anyhow::Error> {
-        let threads = crate::threading::resolve_threads(threads);
-        let semaphore = Arc::new(Semaphore::new(threads));
-        let error = Arc::new(crate::threading::SharedError::new());
-
-        while let Some(entry) = self.next_walk_entry().await {
-            match entry {
-                Ok(entry) => {
-                    if crate::unlikely(error.stopped()) {
-                        break;
-                    }
-
-                    let semaphore = Arc::clone(&semaphore);
-                    let error = Arc::clone(&error);
-                    let func = func.clone();
-
-                    let permit = match semaphore.acquire_owned().await {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    };
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        match func(entry).await {
-                            Ok(_) => {}
-                            Err(err) => {
-                                error.fail(err);
-                            }
-                        }
-                    });
-                }
-                Err(err) => {
-                    error.fail(err);
-                    break;
-                }
-            }
-        }
-
-        semaphore.acquire_many(threads as u32).await.ok();
-
-        if let Some(err) = error.take() {
-            return Err(err);
-        }
-
-        Ok(())
     }
 }
 
@@ -760,11 +706,6 @@ pub trait VirtualReadableFilesystem: Send + Sync {
         path: &(dyn AsRef<Path> + Send + Sync),
         is_ignored: IsIgnoredFn,
     ) -> Result<Box<dyn DirectoryWalk + Send + Sync + 'a>, anyhow::Error>;
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error>;
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),
@@ -976,6 +917,15 @@ pub trait VirtualWritableFilesystem: VirtualReadableFilesystem {
         file_type: FileType,
     ) -> Result<(), anyhow::Error>;
 
+    fn quota_copy_from(
+        &self,
+        source_server: &crate::server::Server,
+        source: &Path,
+        destination: &Path,
+        permissions: Option<PortablePermissions>,
+        progress: Option<&Arc<std::sync::atomic::AtomicU64>>,
+        listener: crate::io::abort::AbortListener,
+    ) -> Result<u64, anyhow::Error>;
     /// Copies the regular file at `source` on `source_server`'s own filesystem to
     /// `destination` here, through the server's quota accounting. Only a primary
     /// server filesystem can do this, and `destination` is judged like any other

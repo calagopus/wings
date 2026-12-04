@@ -11,21 +11,11 @@ pub enum CompressionWriter<'a, W: Write + Send + 'static> {
         buffered: usize,
         writer: gzp::par::compress::ParCompress<'a, StoredFallbackGzip, W>,
     },
-    Xz {
-        writes: usize,
-        writer: Box<lzma_rust2::XzWriterMt<W>>,
-    },
-    Lzip {
-        writes: usize,
-        writer: Box<lzma_rust2::LzipWriterMt<W>>,
-    },
+    Xz(Box<lzma_rust2::XzWriterMt<W>>),
+    Lzip(Box<lzma_rust2::LzipWriterMt<W>>),
     Bz2(bzip2::write::BzEncoder<W>),
     Lz4(lzzzz::lz4f::WriteCompressor<W>),
-    Zstd {
-        writes: usize,
-        multithreaded: bool,
-        writer: zstd::Encoder<'a, W>,
-    },
+    Zstd(zstd::Encoder<'a, W>),
 }
 
 impl<'a, W: Write + Send + 'static> CompressionWriter<'a, W> {
@@ -49,25 +39,21 @@ impl<'a, W: Write + Send + 'static> CompressionWriter<'a, W> {
                     .compression_level(gzp::Compression::new(compression_level.to_deflate_level()))
                     .from_writer(writer),
             },
-            CompressionType::Xz => CompressionWriter::Xz {
-                writes: 0,
-                writer: Box::new(lzma_rust2::XzWriterMt::new(
-                    writer,
-                    {
-                        let mut options =
-                            lzma_rust2::XzOptions::with_preset(compression_level.to_xz_level());
-                        options.set_block_size(Some(unsafe {
-                            std::num::NonZeroU64::new_unchecked(128 * 1024)
-                        }));
+            CompressionType::Xz => CompressionWriter::Xz(Box::new(lzma_rust2::XzWriterMt::new(
+                writer,
+                {
+                    let mut options =
+                        lzma_rust2::XzOptions::with_preset(compression_level.to_xz_level());
+                    options.set_block_size(Some(unsafe {
+                        std::num::NonZeroU64::new_unchecked(128 * 1024)
+                    }));
 
-                        options
-                    },
-                    threads as u32,
-                )?),
-            },
-            CompressionType::Lzip => CompressionWriter::Lzip {
-                writes: 0,
-                writer: Box::new(lzma_rust2::LzipWriterMt::new(
+                    options
+                },
+                threads as u32,
+            )?)),
+            CompressionType::Lzip => {
+                CompressionWriter::Lzip(Box::new(lzma_rust2::LzipWriterMt::new(
                     writer,
                     {
                         let mut options =
@@ -79,8 +65,8 @@ impl<'a, W: Write + Send + 'static> CompressionWriter<'a, W> {
                         options
                     },
                     threads as u32,
-                )?),
-            },
+                )?))
+            }
             CompressionType::Bz2 => CompressionWriter::Bz2(bzip2::write::BzEncoder::new(
                 writer,
                 bzip2::Compression::new(compression_level.to_bz2_level()),
@@ -91,19 +77,14 @@ impl<'a, W: Write + Send + 'static> CompressionWriter<'a, W> {
                     .compression_level(compression_level.to_lz4_level())
                     .build(),
             )?),
-            CompressionType::Zstd => CompressionWriter::Zstd {
-                writes: 0,
-                multithreaded: threads > 1,
-                writer: {
-                    let mut encoder =
-                        zstd::Encoder::new(writer, compression_level.to_zstd_level())?;
-                    if threads > 1 {
-                        encoder.multithread(threads as u32).ok();
-                    }
+            CompressionType::Zstd => CompressionWriter::Zstd({
+                let mut encoder = zstd::Encoder::new(writer, compression_level.to_zstd_level())?;
+                if threads > 1 {
+                    encoder.multithread(threads as u32).ok();
+                }
 
-                    encoder
-                },
-            },
+                encoder
+            }),
         })
     }
 
@@ -113,14 +94,14 @@ impl<'a, W: Write + Send + 'static> CompressionWriter<'a, W> {
             CompressionWriter::Gz { mut writer, .. } => {
                 Ok(writer.finish().map_err(std::io::Error::other)?)
             }
-            CompressionWriter::Xz { writer, .. } => Ok(writer.finish()?),
-            CompressionWriter::Lzip { writer, .. } => Ok(writer.finish()?),
+            CompressionWriter::Xz(writer) => Ok(writer.finish()?),
+            CompressionWriter::Lzip(writer) => Ok(writer.finish()?),
             CompressionWriter::Bz2(writer) => Ok(writer.finish()?),
             CompressionWriter::Lz4(mut writer) => {
                 writer.flush()?;
                 Ok(writer.into_inner())
             }
-            CompressionWriter::Zstd { writer, .. } => Ok(writer.finish()?),
+            CompressionWriter::Zstd(writer) => Ok(writer.finish()?),
         }
     }
 }
@@ -145,41 +126,11 @@ impl<'a, W: Write + Send + 'static> Write for CompressionWriter<'a, W> {
 
                 Ok(written)
             }
-            CompressionWriter::Xz { writes, writer } => {
-                *writes += 1;
-
-                if *writes % 64 == 0 {
-                    writer.flush()?;
-                }
-
-                writer.write(buf)
-            }
-            CompressionWriter::Lzip { writes, writer } => {
-                *writes += 1;
-
-                if *writes % 64 == 0 {
-                    writer.flush()?;
-                }
-
-                writer.write(buf)
-            }
+            CompressionWriter::Xz(writer) => writer.write(buf),
+            CompressionWriter::Lzip(writer) => writer.write(buf),
             CompressionWriter::Bz2(writer) => writer.write(buf),
             CompressionWriter::Lz4(writer) => writer.write(buf),
-            CompressionWriter::Zstd {
-                writes,
-                multithreaded,
-                writer,
-            } => {
-                if *multithreaded {
-                    *writes += 1;
-
-                    if *writes % 64 == 0 {
-                        writer.flush()?;
-                    }
-                }
-
-                writer.write(buf)
-            }
+            CompressionWriter::Zstd(writer) => writer.write(buf),
         }
     }
 
@@ -191,11 +142,11 @@ impl<'a, W: Write + Send + 'static> Write for CompressionWriter<'a, W> {
                 *buffered = 0;
                 writer.flush()
             }
-            CompressionWriter::Xz { writer, .. } => writer.flush(),
-            CompressionWriter::Lzip { writer, .. } => writer.flush(),
+            CompressionWriter::Xz(writer) => writer.flush(),
+            CompressionWriter::Lzip(writer) => writer.flush(),
             CompressionWriter::Bz2(writer) => writer.flush(),
             CompressionWriter::Lz4(writer) => writer.flush(),
-            CompressionWriter::Zstd { writer, .. } => writer.flush(),
+            CompressionWriter::Zstd(writer) => writer.flush(),
         }
     }
 }

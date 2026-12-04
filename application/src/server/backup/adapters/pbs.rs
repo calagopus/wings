@@ -20,9 +20,9 @@ use crate::{
             cap::FileType,
             file::AsyncServerFile,
             virtualfs::{
-                AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead,
-                AsyncReadableFileStream, ByteRange, DirectoryListing, DirectoryWalk, FileMetadata,
-                FileRead, IsIgnoredFn, VirtualReadableFilesystem,
+                AsyncDirectoryStreamWalk, AsyncFileRead, AsyncReadableFileStream, ByteRange,
+                DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IsIgnoredFn,
+                VirtualReadableFilesystem,
             },
         },
     },
@@ -1322,16 +1322,6 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
             self.tree.walk(path.as_ref(), &is_ignored),
         )))
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        Ok(Box::new(TreeWalk::new(
-            self.tree.walk(path.as_ref(), &is_ignored),
-        )))
-    }
-
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),

@@ -12,9 +12,9 @@ use crate::{
         encode_mode,
         usage::SpaceDelta,
         virtualfs::{
-            AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead, AsyncReadableFileStream,
-            ByteRange, DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IgnoreVerdict,
-            IsIgnoredFn, ReadableFileStream, VirtualReadableFilesystem,
+            AsyncDirectoryStreamWalk, AsyncFileRead, AsyncReadableFileStream, ByteRange,
+            DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IgnoreVerdict, IsIgnoredFn,
+            ReadableFileStream, VirtualReadableFilesystem,
         },
     },
     utils::{CmpExt, PortablePermissions},
@@ -1235,54 +1235,6 @@ impl VirtualReadableFilesystem for VirtualDdupBakArchive {
 
         Ok(Box::new(IgnoreWalkDir { queue, is_ignored }))
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        struct AsyncIgnoreWalkDir<'a> {
-            queue: VecDeque<(PathBuf, &'a Entry)>,
-            is_ignored: IsIgnoredFn,
-        }
-
-        #[async_trait::async_trait]
-        impl<'a> AsyncDirectoryWalk for AsyncIgnoreWalkDir<'a> {
-            async fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>> {
-                while let Some((path, entry)) = self.queue.pop_front() {
-                    let file_type = VirtualDdupBakArchive::ddup_bak_entry_to_file_type(entry);
-                    let Some((path, kept)) = VirtualDdupBakArchive::walk_verdict(
-                        self.is_ignored.call_async(file_type, path).await,
-                        file_type,
-                    ) else {
-                        continue;
-                    };
-
-                    if let Entry::Directory(dir) = entry {
-                        self.queue.extend(
-                            dir.entries
-                                .iter()
-                                .map(|child| (path.join(child.name()), child)),
-                        );
-                    }
-                    if !kept {
-                        continue;
-                    }
-
-                    return Some(Ok((file_type, path)));
-                }
-                None
-            }
-        }
-
-        let path = path.as_ref();
-        let queue = Self::dir_children(&self.archive, path)
-            .iter()
-            .map(|child| (path.join(child.name()), child))
-            .collect();
-
-        Ok(Box::new(AsyncIgnoreWalkDir { queue, is_ignored }))
-    }
-
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),

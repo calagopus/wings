@@ -1,6 +1,6 @@
 use super::{
-    AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead, ByteRange, DirectoryListing,
-    DirectoryWalk, FileMetadata, FileRead, IsIgnoredFn, VirtualReadableFilesystem,
+    AsyncDirectoryStreamWalk, AsyncFileRead, ByteRange, DirectoryListing, DirectoryWalk,
+    FileMetadata, FileRead, IsIgnoredFn, VirtualReadableFilesystem,
 };
 use crate::{
     io::compression::CompressionLevel,
@@ -202,17 +202,6 @@ impl VirtualReadableFilesystem for VirtualFilteredFilesystem {
 
         self.inner.walk_dir(path, self.merged(is_ignored))
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        self.check_reachable(FileType::Dir, path.as_ref())?;
-
-        self.inner
-            .async_walk_dir(path, self.merged(is_ignored))
-            .await
-    }
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),
@@ -375,12 +364,9 @@ mod tests {
             assert!(walked.iter().any(|path| path.ends_with("other.yml")));
             assert!(!walked.iter().any(|path| path.ends_with("config.yml")));
 
-            let mut walk = fs
-                .async_walk_dir(&"plugins", IsIgnoredFn::default())
-                .await
-                .unwrap();
+            let mut walk = fs.walk_dir(&"plugins", IsIgnoredFn::default()).unwrap();
             let mut walked = Vec::new();
-            while let Some(entry) = walk.next_entry().await {
+            while let Some(entry) = walk.next_entry() {
                 walked.push(entry.unwrap().1);
             }
             assert!(walked.iter().any(|path| path.ends_with("other.yml")));

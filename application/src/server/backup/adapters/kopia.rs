@@ -17,9 +17,9 @@ use crate::{
             cap::FileType,
             encode_mode,
             virtualfs::{
-                AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead,
-                AsyncReadableFileStream, ByteRange, DirectoryListing, DirectoryWalk, FileMetadata,
-                FileRead, IsIgnoredFn, VirtualReadableFilesystem,
+                AsyncDirectoryStreamWalk, AsyncFileRead, AsyncReadableFileStream, ByteRange,
+                DirectoryListing, DirectoryWalk, FileMetadata, FileRead, IsIgnoredFn,
+                VirtualReadableFilesystem,
             },
         },
     },
@@ -1495,70 +1495,6 @@ impl VirtualKopiaBackup {
         }
     }
 
-    fn flatten_walk<'a>(
-        &'a self,
-        rel: PathBuf,
-        oid: Arc<str>,
-        depth: usize,
-        is_ignored: &'a IsIgnoredFn,
-        out: &'a mut Vec<(FileType, PathBuf, String)>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), anyhow::Error>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            if depth >= MAX_TREE_DEPTH {
-                tracing::warn!(
-                    rel = %rel.display(),
-                    "kopia flatten_walk exceeded the maximum tree depth, skipping subtree",
-                );
-
-                return Ok(());
-            }
-
-            let dir = match self.load_dir(&oid).await {
-                Ok(dir) => dir,
-                Err(err) => {
-                    tracing::warn!(
-                        rel = %rel.display(),
-                        oid = %oid,
-                        "kopia flatten_walk failed to load directory, skipping subtree: {:?}",
-                        err,
-                    );
-                    return Ok(());
-                }
-            };
-
-            for (name, entry) in dir.entries.iter() {
-                if entry.file_type.is_dir() {
-                    continue;
-                }
-                let child_path = rel.join(name.as_str());
-                if let Some(filtered) = (is_ignored)(entry.file_type, child_path).keep() {
-                    out.push((entry.file_type, filtered, entry.oid.clone()));
-                }
-            }
-
-            for (name, entry) in dir.entries.iter() {
-                if !entry.file_type.is_dir() {
-                    continue;
-                }
-                let child_path = rel.join(name.as_str());
-                if let Some(filtered) = (is_ignored)(FileType::Dir, child_path.clone()).keep() {
-                    out.push((FileType::Dir, filtered, String::new()));
-                }
-                self.flatten_walk(
-                    child_path,
-                    Arc::from(entry.oid.as_str()),
-                    depth + 1,
-                    is_ignored,
-                    out,
-                )
-                .await?;
-            }
-
-            Ok(())
-        })
-    }
-
     fn flatten_walk_blocking(
         &self,
         rel: PathBuf,
@@ -1802,37 +1738,6 @@ impl VirtualReadableFilesystem for VirtualKopiaBackup {
             items: items.into_iter(),
         }))
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        let base = path.as_ref().to_path_buf();
-        let mut flat: Vec<(FileType, PathBuf, String)> = Vec::new();
-
-        if let Ok(oid) = self.resolve_dir_oid(&base).await {
-            self.flatten_walk(base, oid, 0, &is_ignored, &mut flat)
-                .await?;
-        }
-
-        struct TreeWalk {
-            items: std::vec::IntoIter<(FileType, PathBuf)>,
-        }
-
-        #[async_trait::async_trait]
-        impl AsyncDirectoryWalk for TreeWalk {
-            async fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>> {
-                self.items.next().map(Ok)
-            }
-        }
-
-        let items: Vec<(FileType, PathBuf)> = flat.into_iter().map(|(ft, p, _)| (ft, p)).collect();
-
-        Ok(Box::new(TreeWalk {
-            items: items.into_iter(),
-        }))
-    }
-
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),

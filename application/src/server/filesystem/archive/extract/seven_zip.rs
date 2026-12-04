@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -45,40 +45,43 @@ pub async fn extract_seven_zip(
         let pool = crate::threading::build_pool(options.threads(&server))?;
 
         let error = Arc::new(crate::threading::SharedError::new());
+        let block_index = AtomicUsize::new(0);
 
         pool.in_place_scope(|scope| {
-            for block_index in 0..archive.blocks.len() {
-                let archive = archive.clone();
-                let progress = progress.clone();
-                let mut reader = reader.clone();
-                let destination = destination.clone();
-                let destination_filesystem = destination_filesystem.clone();
-                let error = Arc::clone(&error);
-                let options = options.clone();
+            let archive = &archive;
+            let reader = &reader;
+            let block_index = &block_index;
+            let progress = &progress;
+            let destination = &destination;
+            let destination_filesystem = &destination_filesystem;
+            let error = &error;
+            let options = &options;
 
-                scope.spawn(move |_| {
+            scope.spawn_broadcast(move |_, _| {
+                let mut reader = reader.clone();
+                let mut read_buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
+                let password = sevenz_rust2::Password::empty();
+                // entries of a block share one decoder, so a skipped entry still has
+                // to be read for the next one to start at the right offset
+                let skip = |reader: &mut dyn Read| {
+                    std::io::copy(reader, &mut std::io::sink())
+                        .map(|_| true)
+                        .map_err(|err| sevenz_rust2::Error::Other(err.to_string().into()))
+                };
+
+                loop {
                     if error.stopped() {
                         return;
                     }
 
-                    let password = sevenz_rust2::Password::empty();
-                    let folder = sevenz_rust2::BlockDecoder::new(
-                        1,
-                        block_index,
-                        &archive,
-                        &password,
-                        &mut reader,
-                    );
+                    let block = block_index.fetch_add(1, Ordering::SeqCst);
+                    if block >= archive.blocks.len() {
+                        return;
+                    }
 
-                    let mut read_buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
+                    let folder =
+                        sevenz_rust2::BlockDecoder::new(1, block, archive, &password, &mut reader);
                     let mut last_parent = None;
-                    // entries of a block share one decoder, so a skipped entry still has
-                    // to be read for the next one to start at the right offset
-                    let skip = |reader: &mut dyn Read| {
-                        std::io::copy(reader, &mut std::io::sink())
-                            .map(|_| true)
-                            .map_err(|err| sevenz_rust2::Error::Other(err.to_string().into()))
-                    };
 
                     if let Err(err) = folder.for_each_entries(&mut |entry, reader| {
                         let path = entry.name();
@@ -86,7 +89,7 @@ pub async fn extract_seven_zip(
                             return skip(reader);
                         }
 
-                        let Some(destination_path) = options.resolve(&destination, Path::new(path))
+                        let Some(destination_path) = options.resolve(destination, Path::new(path))
                         else {
                             return skip(reader);
                         };
@@ -174,8 +177,8 @@ pub async fn extract_seven_zip(
                     }) {
                         error.fail(err);
                     }
-                });
-            }
+                }
+            });
         });
 
         if let Some(err) = error.take() {

@@ -73,6 +73,8 @@ impl RevisionRow {
 pub struct Storage {
     conn: Connection,
     zstd_level: i32,
+    /// `SUM(LENGTH(payload))` over every revision
+    payload_bytes: Option<u64>,
 }
 
 impl Storage {
@@ -86,17 +88,27 @@ impl Storage {
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(SCHEMA)?;
 
-        Ok(Self { conn, zstd_level })
+        Ok(Self {
+            conn,
+            zstd_level,
+            payload_bytes: None,
+        })
     }
 
-    pub fn total_payload_bytes(&self) -> Result<u64, anyhow::Error> {
+    pub fn total_payload_bytes(&mut self) -> Result<u64, anyhow::Error> {
+        if let Some(bytes) = self.payload_bytes {
+            return Ok(bytes);
+        }
+
         let n: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM revisions",
             [],
             |r| r.get(0),
         )?;
+        let bytes = n.max(0) as u64;
+        self.payload_bytes = Some(bytes);
 
-        Ok(n.max(0) as u64)
+        Ok(bytes)
     }
 
     pub fn file_payload_bytes(&self, file_id: i64) -> Result<u64, anyhow::Error> {
@@ -291,6 +303,7 @@ impl Storage {
         created_ms: i64,
     ) -> Result<i64, anyhow::Error> {
         let hash = blake3::hash(content);
+        let payload_len = payload.len() as u64;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO revisions(file_id, chain_id, created, size, user_id, base_id, payload, content_hash)
@@ -311,6 +324,7 @@ impl Storage {
             params![id, id],
         )?;
         tx.commit()?;
+        self.add_payload_bytes(payload_len);
 
         Ok(id)
     }
@@ -327,6 +341,7 @@ impl Storage {
         created_ms: i64,
     ) -> Result<i64, anyhow::Error> {
         let hash = blake3::hash(content);
+        let payload_len = payload.len() as u64;
         self.conn.execute(
             "INSERT INTO revisions(file_id, chain_id, created, size, user_id, base_id, payload, content_hash)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -341,8 +356,36 @@ impl Storage {
                 hash.as_bytes().to_vec(),
             ],
         )?;
+        self.add_payload_bytes(payload_len);
 
         Ok(self.conn.last_insert_rowid())
+    }
+
+    fn add_payload_bytes(&mut self, bytes: u64) {
+        if let Some(total) = &mut self.payload_bytes {
+            *total += bytes;
+        }
+    }
+
+    /// Returns the rows and payload bytes removed.
+    fn delete_revisions(
+        &mut self,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<(u64, u64), anyhow::Error> {
+        let total = self.payload_bytes.take();
+
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "DELETE FROM revisions WHERE {filter} RETURNING LENGTH(payload)"
+        ))?;
+        let lengths = stmt
+            .query_map(params, |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let freed: u64 = lengths.iter().map(|&length| length.max(0) as u64).sum();
+
+        self.payload_bytes = total.map(|total| total.saturating_sub(freed));
+
+        Ok((lengths.len() as u64, freed))
     }
 
     pub fn reconstruct(&self, id: i64) -> Result<Vec<u8>, anyhow::Error> {
@@ -441,12 +484,10 @@ impl Storage {
             return Ok(0);
         };
 
-        let n = self.conn.execute(
-            "DELETE FROM revisions WHERE file_id = ? AND chain_id < ?",
-            params![file_id, min_keep],
-        )?;
+        let (n, _) =
+            self.delete_revisions("file_id = ? AND chain_id < ?", params![file_id, min_keep])?;
 
-        Ok(n as u64)
+        Ok(n)
     }
 
     pub fn drop_oldest_chain(
@@ -485,18 +526,10 @@ impl Storage {
             return Ok(0);
         };
 
-        let freed: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM revisions
-            WHERE file_id = ? AND chain_id = ?",
-            params![file_id, oldest],
-            |r| r.get(0),
-        )?;
-        self.conn.execute(
-            "DELETE FROM revisions WHERE file_id = ? AND chain_id = ?",
-            params![file_id, oldest],
-        )?;
+        let (_, freed) =
+            self.delete_revisions("file_id = ? AND chain_id = ?", params![file_id, oldest])?;
 
-        Ok(freed.max(0) as u64)
+        Ok(freed)
     }
 
     pub fn drop_globally_oldest_chain(
@@ -524,21 +557,14 @@ impl Storage {
             return Ok(0);
         };
 
-        let freed: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM revisions
-            WHERE file_id = ? AND chain_id = ?",
-            params![file_id, chain_id],
-            |r| r.get(0),
-        )?;
-        self.conn.execute(
-            "DELETE FROM revisions WHERE file_id = ? AND chain_id = ?",
-            params![file_id, chain_id],
-        )?;
+        let (_, freed) =
+            self.delete_revisions("file_id = ? AND chain_id = ?", params![file_id, chain_id])?;
 
-        Ok(freed.max(0) as u64)
+        Ok(freed)
     }
 
     pub fn delete_file(&mut self, path: &str) -> Result<(), anyhow::Error> {
+        self.payload_bytes = None;
         self.conn
             .execute("DELETE FROM files WHERE path = ?", params![path])?;
         Ok(())
@@ -553,6 +579,7 @@ impl Storage {
     }
 
     pub fn clear(&mut self) -> Result<(), anyhow::Error> {
+        self.payload_bytes = None;
         self.conn.execute("DELETE FROM revisions", [])?;
         self.conn.execute("DELETE FROM files", [])?;
 

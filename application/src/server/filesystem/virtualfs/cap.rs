@@ -1,11 +1,14 @@
 use super::{
-    AsyncDirectoryStreamWalk, AsyncDirectoryWalk, AsyncFileRead, AsyncReadableFileStream,
+    AsyncDirectoryStreamWalk, AsyncFileRead, AsyncReadableFileStream,
     AsyncWritableSeekableFileStream, ByteRange, CheckedDirectoryListing, DirectoryListing,
     DirectoryWalkFilterFn, DirectoryWalkFn, FileMetadata, FileRead, FileType, IgnoreVerdict,
     IsIgnoredFn, VirtualWalkEntry, WritableSeekableFileStream, read_dir_checked,
 };
 use crate::{
-    io::{abort::AbortListener, compression::CompressionLevel},
+    io::{
+        abort::{AbortGuard, AbortListener},
+        compression::CompressionLevel,
+    },
     models::DirectoryEntry,
     server::filesystem::{
         DirectoryEntryOptions, PreparedDirectoryEntry,
@@ -1179,42 +1182,6 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
 
         Ok(Box::new(IgnoreWalkDir { inner: walk_dir }))
     }
-    async fn async_walk_dir<'a>(
-        &'a self,
-        path: &(dyn AsRef<Path> + Send + Sync),
-        is_ignored: IsIgnoredFn,
-    ) -> Result<Box<dyn AsyncDirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        let is_ignored = self.async_walk_filter(path.as_ref(), is_ignored).await?;
-        let walk_dir = self
-            .inner
-            .async_walk_dir(path)
-            .await?
-            .with_is_ignored(is_ignored);
-
-        struct IgnoreAsyncWalkDir {
-            inner: crate::server::filesystem::cap::AsyncWalkDir,
-        }
-
-        #[async_trait::async_trait]
-        impl AsyncDirectoryWalk for IgnoreAsyncWalkDir {
-            async fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>> {
-                self.inner.next_entry().await.map(|res| {
-                    res.map(|entry| (entry.file_type(), entry.path))
-                        .map_err(|err| err.into())
-                })
-            }
-
-            async fn next_walk_entry(&mut self) -> Option<Result<VirtualWalkEntry, anyhow::Error>> {
-                self.inner.next_entry().await.map(|res| {
-                    res.map(VirtualWalkEntry::with_source)
-                        .map_err(|err| err.into())
-                })
-            }
-        }
-
-        Ok(Box::new(IgnoreAsyncWalkDir { inner: walk_dir }))
-    }
-
     async fn async_walk_dir_stream<'a>(
         &'a self,
         path: &(dyn AsRef<Path> + Send + Sync),
@@ -1327,7 +1294,7 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
             .load()
             .api
             .file_compression_threads;
-        let (reader, writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
+        let (reader, writer) = crate::io::pipe::pipe(crate::FILE_STREAM_BUFFER_SIZE);
         let (reader, signal) = crate::io::fallible_reader::FallibleReader::new(reader);
 
         tokio::spawn({
@@ -1866,6 +1833,34 @@ impl super::VirtualWritableFilesystem for VirtualCapFilesystem {
         Ok(())
     }
 
+    fn quota_copy_from(
+        &self,
+        source_server: &crate::server::Server,
+        source: &Path,
+        destination: &Path,
+        permissions: Option<PortablePermissions>,
+        progress: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        listener: AbortListener,
+    ) -> Result<u64, anyhow::Error> {
+        if !self.is_primary_server_fs {
+            return Err(anyhow::anyhow!(
+                "quota copies only write to the primary server filesystem"
+            ));
+        }
+
+        let destination = self.check_write(FileType::File, destination, true)?;
+
+        Ok(source_server.filesystem.quota_copy(
+            source,
+            &destination,
+            &self.server,
+            permissions,
+            None,
+            progress,
+            listener,
+            |file| self.check_opened(&destination, file),
+        )?)
+    }
     async fn async_quota_copy_from(
         &self,
         source_server: &crate::server::Server,
@@ -1874,34 +1869,31 @@ impl super::VirtualWritableFilesystem for VirtualCapFilesystem {
         permissions: Option<PortablePermissions>,
         progress: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<u64, anyhow::Error> {
-        if !self.is_primary_server_fs {
-            return Err(anyhow::anyhow!(
-                "quota copies only write to the primary server filesystem"
-            ));
-        }
+        let (guard, listener) = AbortGuard::new();
 
-        let destination = self
-            .async_check_write(FileType::File, destination, true)
-            .await?;
-        let check = {
+        let copied = tokio::task::spawn_blocking({
             let this = self.clone();
-            let destination = destination.clone();
+            let source_server = source_server.clone();
+            let source = source.to_path_buf();
+            let destination = destination.to_path_buf();
+            let progress = progress.cloned();
 
-            move |file: &std::fs::File| this.check_opened(&destination, file)
-        };
+            move || {
+                this.quota_copy_from(
+                    &source_server,
+                    &source,
+                    &destination,
+                    permissions,
+                    progress.as_ref(),
+                    listener,
+                )
+            }
+        })
+        .await??;
 
-        Ok(source_server
-            .filesystem
-            .async_quota_copy_checked(
-                source,
-                &destination,
-                &self.server,
-                permissions,
-                None,
-                progress,
-                check,
-            )
-            .await?)
+        drop(guard);
+
+        Ok(copied)
     }
 }
 
@@ -2904,7 +2896,7 @@ mod tests {
         });
     }
 
-    // VirtualCapFilesystem::async_walk_dir
+    // VirtualCapFilesystem::walk_dir
     #[cfg(unix)]
     #[test]
     fn walk_through_dir_symlink_hides_egg_denied_target_entries() {
@@ -2919,14 +2911,17 @@ mod tests {
                 .update_ignored(&["/cached/secret.txt"])
                 .await;
 
-            let mut walk = fixture
-                .fs
-                .async_walk_dir(&"dir-link", IsIgnoredFn::default())
-                .await?;
-            let mut paths = Vec::new();
-            while let Some(entry) = walk.next_entry().await {
-                paths.push(entry?.1);
-            }
+            let fs = fixture.fs.clone();
+            let paths = std::thread::spawn(move || {
+                let mut walk = fs.walk_dir(&"dir-link", IsIgnoredFn::default())?;
+                let mut paths = Vec::new();
+                while let Some(entry) = walk.next_entry() {
+                    paths.push(entry?.1);
+                }
+                Ok::<_, anyhow::Error>(paths)
+            })
+            .join()
+            .expect("walk worker panicked")?;
 
             let names: Vec<_> = paths.iter().filter_map(|path| path.file_name()).collect();
             assert!(names.iter().any(|name| *name == "inside.txt"));
@@ -2936,7 +2931,6 @@ mod tests {
         });
     }
 
-    // VirtualCapFilesystem::walk_dir
     #[cfg(unix)]
     #[test]
     fn walk_through_dir_symlink_hides_request_denied_target_entries() {
@@ -3184,13 +3178,17 @@ mod tests {
                 .collect();
             assert_eq!(names, ["other.yml"]);
 
-            let mut walk = fs
-                .async_walk_dir(&"peek/Vault", IsIgnoredFn::default())
-                .await?;
-            let mut paths = Vec::new();
-            while let Some(entry) = walk.next_entry().await {
-                paths.push(entry?.1);
-            }
+            let walked = fs.clone();
+            let paths = std::thread::spawn(move || {
+                let mut walk = walked.walk_dir(&"peek/Vault", IsIgnoredFn::default())?;
+                let mut paths = Vec::new();
+                while let Some(entry) = walk.next_entry() {
+                    paths.push(entry?.1);
+                }
+                Ok::<_, anyhow::Error>(paths)
+            })
+            .join()
+            .expect("walk worker panicked")?;
             let names: Vec<_> = paths.iter().filter_map(|path| path.file_name()).collect();
             assert!(names.iter().any(|name| *name == "other.yml"));
             assert!(!names.iter().any(|name| *name == "config.yml"));

@@ -4,7 +4,7 @@ use crate::{
     server::filesystem::{
         cap::FileType,
         encode_mode,
-        virtualfs::{AsyncDirectoryWalk, DirectoryWalk, FileMetadata, IsIgnoredFn},
+        virtualfs::{DirectoryWalk, FileMetadata, IsIgnoredFn},
     },
     utils::{PortablePermissions, detect_mime_type},
 };
@@ -313,13 +313,6 @@ impl TreeWalk {
 
 impl DirectoryWalk for TreeWalk {
     fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>> {
-        self.items.next().map(Ok)
-    }
-}
-
-#[async_trait::async_trait]
-impl AsyncDirectoryWalk for TreeWalk {
-    async fn next_entry(&mut self) -> Option<Result<(FileType, PathBuf), anyhow::Error>> {
         self.items.next().map(Ok)
     }
 }
