@@ -81,6 +81,8 @@ pub struct TundraManager {
     reconcile: tokio::sync::Notify,
     disable: tokio::sync::Notify,
     last_restart: parking_lot::Mutex<Option<Instant>>,
+    apply_pending: AtomicBool,
+    metrics_failing_since: parking_lot::Mutex<Option<Instant>>,
     images_refreshed: AtomicBool,
     filesystem: Arc<tokio::sync::Mutex<()>>,
 }
@@ -118,6 +120,8 @@ impl TundraManager {
             reconcile: tokio::sync::Notify::new(),
             disable: tokio::sync::Notify::new(),
             last_restart: parking_lot::Mutex::new(None),
+            apply_pending: AtomicBool::new(false),
+            metrics_failing_since: parking_lot::Mutex::new(None),
             images_refreshed: AtomicBool::new(false),
             filesystem: Arc::new(tokio::sync::Mutex::new(())),
         }))
@@ -409,6 +413,8 @@ mod tests {
             reconcile: tokio::sync::Notify::new(),
             disable: tokio::sync::Notify::new(),
             last_restart: parking_lot::Mutex::new(None),
+            apply_pending: AtomicBool::new(false),
+            metrics_failing_since: parking_lot::Mutex::new(None),
             images_refreshed: AtomicBool::new(false),
             filesystem: Arc::new(tokio::sync::Mutex::new(())),
         }
