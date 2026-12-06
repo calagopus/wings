@@ -210,17 +210,24 @@ fn system_username() -> compact_str::CompactString {
     "calagopus".into()
 }
 fn system_timezone() -> compact_str::CompactString {
-    if let Ok(tz) = std::env::var("TZ") {
-        return tz.into();
-    } else if let Ok(tz) = File::open("/etc/timezone") {
+    if let Ok(tz) = jiff::tz::TimeZone::try_system()
+        && let Some(name) = tz.iana_name()
+    {
+        return name.into();
+    }
+
+    if let Ok(tz) = File::open("/etc/timezone") {
         let mut buf = String::new();
 
-        if std::io::BufReader::new(tz).read_line(&mut buf).is_ok() {
+        if std::io::BufReader::new(tz).read_line(&mut buf).is_ok() && !buf.trim().is_empty() {
             return buf.trim().to_compact_string();
         }
     }
 
-    chrono::Local::now().offset().to_compact_string()
+    match std::env::var("TZ") {
+        Ok(tz) if !tz.is_empty() => tz.into(),
+        _ => "UTC".into(),
+    }
 }
 #[cfg(unix)]
 fn system_passwd_directory() -> SystemPath {
@@ -1826,6 +1833,7 @@ impl Config {
         let migrated_tmp_directory = Self::migrate_tmp_directory(&mut inner);
         let migrated_legacy_limits = Self::migrate_legacy_limits(&mut inner);
         let migrated_legacy_bandwidth = Self::migrate_legacy_bandwidth(&mut inner);
+        let migrated_offset_timezone = Self::migrate_offset_timezone(&mut inner);
         let (mut inner, env_overrides) = crate::env_overrides::apply_to_config(inner)?;
 
         Self::ensure_directories(&inner)?;
@@ -1902,6 +1910,11 @@ impl Config {
         if migrated_legacy_bandwidth {
             tracing::warn!("{LEGACY_BANDWIDTH_WARNING}");
         }
+        if let Some((old, new)) = migrated_offset_timezone {
+            tracing::warn!(
+                "migrated system.timezone from the bare offset {old} to {new}, schedules and containers ran on UTC until now"
+            );
+        }
 
         for applied in &env_overrides.applied {
             tracing::info!("applied environment override {applied}");
@@ -1959,6 +1972,11 @@ impl Config {
         }
         if Self::migrate_legacy_bandwidth(&mut new) {
             tracing::warn!("{LEGACY_BANDWIDTH_WARNING}");
+        }
+        if let Some((old, new)) = Self::migrate_offset_timezone(&mut new) {
+            tracing::warn!(
+                "migrated system.timezone from the bare offset {old} to {new}, schedules and containers ran on UTC until now"
+            );
         }
         let (new, _) = crate::env_overrides::apply_to_config(new)?;
         Self::validate_inner(&new)?;
@@ -2182,10 +2200,6 @@ impl Config {
         Ok(())
     }
 
-    /// Earlier versions defaulted the tmp directory to a path under the system `/tmp`, which is
-    /// the mount target itself in container installs. Once a cleaner on the host removes it, the
-    /// mount inside the container goes stale and wings can no longer create anything below it,
-    /// failing every installation until the container is recreated.
     #[cfg(unix)]
     fn migrate_tmp_directory(cfg: &mut InnerConfig) -> Option<(String, String)> {
         const LEGACY_TMP_DIRECTORIES: [&str; 2] = ["/tmp/calagopus-wings", "/tmp/pterodactyl"];
@@ -2200,9 +2214,21 @@ impl Config {
         Some((old, cfg.system.tmp_directory.as_str(cfg).into_owned()))
     }
 
-    /// Moves `api.server_remote_download_limit` into `limits.server_concurrent_pulls`. The old
-    /// key blocked every pull at `0`, where the new one means unlimited, so `0` turns into
-    /// `api.disable_remote_download` instead.
+    fn migrate_offset_timezone(cfg: &mut InnerConfig) -> Option<(String, String)> {
+        let is_offset = matches!(
+            cfg.system.timezone.as_bytes(),
+            [b'+' | b'-', h1, h2, b':', m1, m2] if [h1, h2, m1, m2].iter().all(|byte| byte.is_ascii_digit())
+        );
+        if !is_offset {
+            return None;
+        }
+
+        let old = cfg.system.timezone.to_string();
+        cfg.system.timezone = system_timezone();
+
+        Some((old, cfg.system.timezone.to_string()))
+    }
+
     fn migrate_legacy_limits(cfg: &mut InnerConfig) -> bool {
         let Some(limit) = cfg.api.server_remote_download_limit.take() else {
             return false;
@@ -2217,8 +2243,6 @@ impl Config {
         true
     }
 
-    /// Moves `docker.bandwidth.enabled` into `docker.bandwidth.backend`, where `false` became
-    /// the `disabled` backend and `true` is the `auto` default.
     fn migrate_legacy_bandwidth(cfg: &mut InnerConfig) -> bool {
         let Some(enabled) = cfg.docker.bandwidth.enabled.take() else {
             return false;
@@ -2897,6 +2921,62 @@ mod tests {
 
         assert!(Config::migrate_legacy_limits(&mut cfg));
         assert_eq!(cfg.limits.server_concurrent_pulls, 5);
+    }
+
+    // migrate_offset_timezone
+    #[test]
+    fn offset_timezone_from_yaml_is_replaced_once() {
+        let mut cfg = from_yaml("system:\n  timezone: \"+01:00\"\n");
+
+        let migrated = Config::migrate_offset_timezone(&mut cfg);
+
+        let (old, new) = migrated.expect("offset timezone should be migrated");
+        assert_eq!(old, "+01:00");
+        assert_eq!(new, cfg.system.timezone.as_str());
+        assert_ne!(cfg.system.timezone, "+01:00");
+        assert!(!cfg.system.timezone.is_empty());
+        assert_eq!(Config::migrate_offset_timezone(&mut cfg), None);
+    }
+
+    #[test]
+    fn every_hh_mm_offset_shape_is_replaced() {
+        for offset in ["+01:00", "-05:30", "+00:00"] {
+            let mut cfg = InnerConfig::default();
+            cfg.system.timezone = offset.into();
+
+            let migrated = Config::migrate_offset_timezone(&mut cfg);
+
+            assert_eq!(
+                migrated,
+                Some((offset.to_string(), cfg.system.timezone.to_string())),
+                "{offset}"
+            );
+            assert_ne!(cfg.system.timezone, offset, "{offset}");
+            assert!(!cfg.system.timezone.is_empty(), "{offset}");
+            assert_eq!(Config::migrate_offset_timezone(&mut cfg), None, "{offset}");
+        }
+    }
+
+    #[test]
+    fn non_offset_timezones_are_untouched() {
+        for timezone in [
+            "Europe/Berlin",
+            "UTC",
+            "+0100",
+            "+1:00",
+            "+01:00:00",
+            "01:00",
+            "+ab:cd",
+            "",
+        ] {
+            let mut cfg = InnerConfig::default();
+            cfg.system.timezone = timezone.into();
+
+            let migrated = Config::migrate_offset_timezone(&mut cfg);
+
+            assert_eq!(migrated, None, "{timezone:?}");
+            assert_eq!(cfg.system.timezone, timezone, "{timezone:?}");
+        }
     }
 
     // SystemResourceHistory

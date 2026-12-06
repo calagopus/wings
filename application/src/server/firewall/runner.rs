@@ -417,10 +417,7 @@ impl DockerHelper {
         });
 
         match self.docker.start_container(container_id, None).await {
-            Ok(())
-            | Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 304, ..
-            }) => Ok(task),
+            Ok(_) => Ok(task),
             Err(err) => {
                 task.abort();
 

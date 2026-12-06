@@ -19,6 +19,7 @@ use std::{
     },
     time::Instant,
 };
+use tokio::io::AsyncWriteExt;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
 use utoipa_axum::router::OpenApiRouter;
 
@@ -537,27 +538,25 @@ async fn main_rt() {
                 tracing::info!("connecting to docker");
                 let config_ref = config.load();
                 let docker = Arc::new(
-                    match if config_ref.docker.socket.starts_with("http://")
-                        || config_ref.docker.socket.starts_with("tcp://")
+                    match crate::server::executor::docker::connect(&config_ref.docker.socket, 120)
+                        .await
                     {
-                        bollard::Docker::connect_with_http(
-                            &config_ref.docker.socket,
-                            120,
-                            bollard::API_DEFAULT_VERSION,
-                        )
-                    } else {
-                        bollard::Docker::connect_with_local(
-                            &config_ref.docker.socket,
-                            120,
-                            bollard::API_DEFAULT_VERSION,
-                        )
-                    } {
                         Ok(docker) => docker,
                         Err(err) => exit_error!("failed to connect to docker: {:?}", err),
                     },
                 );
 
                 drop(config_ref);
+
+                match docker.info().await.map(|info| info.cgroup_version) {
+                    Ok(Some(bollard::models::SystemInfoCgroupVersionEnum::_1)) => {
+                        crate::server::executor::docker::cgroup::set_engine_unified(false)
+                    }
+                    Ok(Some(bollard::models::SystemInfoCgroupVersionEnum::_2)) => {
+                        crate::server::executor::docker::cgroup::set_engine_unified(true)
+                    }
+                    _ => {}
+                }
 
                 if let Err(err) = config.ensure_docker_network(&docker).await {
                     exit_error!("failed to boot server executor: {:?}", err);
@@ -856,13 +855,22 @@ async fn main_rt() {
                         {
                             exit_error!("failed to create sftp host key directory: {:?}", err);
                         }
-                        if let Err(err) = tokio::fs::write(
-                            key_file,
-                            key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
-                                .expect("failed to convert sftp host key to OpenSSH format"),
-                        )
-                        .await
-                        {
+                        let mut options = tokio::fs::OpenOptions::new();
+                        options.create(true).write(true).truncate(true);
+                        #[cfg(unix)]
+                        options.mode(0o600);
+                        let written = match options.open(&key_file).await {
+                            Ok(mut file) => {
+                                file.write_all(
+                                    key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                                        .expect("failed to convert sftp host key to OpenSSH format")
+                                        .as_bytes(),
+                                )
+                                .await
+                            }
+                            Err(err) => Err(err),
+                        };
+                        if let Err(err) = written {
                             exit_error!("failed to write sftp host key: {:?}", err);
                         }
 
@@ -875,6 +883,20 @@ async fn main_rt() {
                         key
                     }
                 };
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+
+                    if let Err(err) = tokio::fs::set_permissions(
+                        &key_file,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .await
+                    {
+                        tracing::warn!("failed to restrict sftp host key permissions: {}", err);
+                    }
+                }
 
                 let config = russh::server::Config {
                     server_id: russh::SshId::Standard("SSH-2.0-Calagopus-Wings".into()),

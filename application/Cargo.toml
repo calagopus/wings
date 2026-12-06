@@ -16,7 +16,7 @@ axum = { version = "0.8.1", features = ["http2", "ws", "multipart"] }
 axum-server = { version = "0.9.0", features = ["tls-rustls"] }
 axum-extra = { version = "0.12.1", features = ["query"] }
 tower-http = { version = "0.7.0", features = ["catch-panic"] }
-bollard = "0.21.0"
+bollard = "0.22.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 utoipa = { version = "5.4.0", features = ["axum_extras", "preserve_order", "chrono", "indexmap", "uuid"] }
@@ -63,7 +63,6 @@ hickory-resolver = { workspace = true }
 constant_time_eq = "0.6.0"
 new_mime_guess = "4.0.4"
 async-trait = "0.1.88"
-chrono-tz = "0.10.4"
 gzp = { version = "2.0.0", default-features = false, features = ["deflate_zlib_ng"] }
 lzma-rust2 = { version = "0.26.0", features = ["optimization"] }
 bzip2 = "0.6.0"
@@ -99,8 +98,9 @@ parking_lot = "0.13.0"
 toml_edit = "0.25.12"
 ini-roundtrip = "0.2.1"
 yrs = "0.28.0"
-croner = { version = "5.0.1", features = ["serde"] }
+croner = { version = "5.0.1", default-features = false, features = ["std", "jiff", "serde"] }
 time = "0.3.55"
+jiff = { version = "1.1.0", features = ["serde", "tzdb-bundle-always"] }
 semver = "1.0.28"
 diffy = "0.5.2"
 qbsdiff = "1.4.4"

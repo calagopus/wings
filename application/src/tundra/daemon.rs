@@ -84,7 +84,12 @@ async fn extract_binary(
 ) -> Result<bool, anyhow::Error> {
     use std::os::unix::fs::PermissionsExt;
 
-    let inspect = docker.inspect_image(image).await?;
+    let inspect = docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await?;
     let digest = inspect
         .id
         .ok_or_else(|| anyhow::anyhow!("the tundra source image {image} reports no id"))?;
@@ -215,7 +220,13 @@ async fn local_image_id(
     docker: &bollard::Docker,
     image: &str,
 ) -> Result<Option<String>, anyhow::Error> {
-    match docker.inspect_image(image).await {
+    match docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await
+    {
         Ok(inspect) => Ok(inspect.id),
         Err(bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
@@ -703,13 +714,7 @@ pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow
         return Ok(());
     }
 
-    match docker.start_container(CONTAINER_NAME, None).await {
-        Ok(())
-        | Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 304, ..
-        }) => {}
-        Err(err) => return Err(err.into()),
-    }
+    docker.start_container(CONTAINER_NAME, None).await?;
 
     manager.apply_pending.store(false, Ordering::Relaxed);
     *manager.metrics_failing_since.lock() = None;

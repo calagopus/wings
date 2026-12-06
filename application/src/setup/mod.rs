@@ -120,13 +120,7 @@ struct ProbeResponse {
 }
 
 async fn probe_docker(socket: &str) -> ProbeDocker {
-    let docker = if socket.starts_with("http://") || socket.starts_with("tcp://") {
-        bollard::Docker::connect_with_http(socket, 5, bollard::API_DEFAULT_VERSION)
-    } else {
-        bollard::Docker::connect_with_local(socket, 5, bollard::API_DEFAULT_VERSION)
-    };
-
-    let version = match docker {
+    let version = match crate::server::executor::docker::connect(socket, 5).await {
         Ok(docker) => docker
             .version()
             .await

@@ -13,6 +13,16 @@ pub fn is_unified() -> bool {
     *UNIFIED.get_or_init(|| Path::new(ROOT).join("cgroup.controllers").exists())
 }
 
+static ENGINE_UNIFIED: OnceLock<bool> = OnceLock::new();
+
+pub fn set_engine_unified(unified: bool) {
+    let _ = ENGINE_UNIFIED.set(unified);
+}
+
+pub fn engine_unified() -> bool {
+    ENGINE_UNIFIED.get().copied().unwrap_or_else(is_unified)
+}
+
 fn unified_dir(proc_cgroup: &str) -> Option<PathBuf> {
     for line in proc_cgroup.lines() {
         let Some((hierarchy, rest)) = line.split_once(':') else {

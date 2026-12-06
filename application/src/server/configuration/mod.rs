@@ -868,7 +868,7 @@ impl ServerConfiguration {
             ),
         };
 
-        if self.build.oom_disabled && crate::server::executor::docker::cgroup::is_unified() {
+        if self.build.oom_disabled && crate::server::executor::docker::cgroup::engine_unified() {
             tracing::warn!(
                 server = %self.uuid,
                 "oom_disabled is set, but the container engine discards it on cgroup v2 hosts"

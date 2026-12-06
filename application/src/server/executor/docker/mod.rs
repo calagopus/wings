@@ -68,6 +68,27 @@ pub fn registry_credentials(
         })
 }
 
+pub async fn connect(
+    socket: &str,
+    timeout: u64,
+) -> Result<bollard::Docker, bollard::errors::Error> {
+    let docker = if socket.starts_with("http://") || socket.starts_with("tcp://") {
+        bollard::Docker::connect_with_http(socket, timeout, bollard::API_DEFAULT_VERSION)?
+    } else {
+        bollard::Docker::connect_with_local(socket, timeout, bollard::API_DEFAULT_VERSION)?
+    };
+
+    docker.negotiate_version().await
+}
+
+fn memory_reservation(resources: &bollard::models::Resources) -> Option<i64> {
+    if cgroup::engine_unified() {
+        None
+    } else {
+        resources.memory_reservation
+    }
+}
+
 #[inline]
 pub fn string_to_option(s: &str) -> Option<String> {
     if s.is_empty() {
@@ -612,7 +633,7 @@ impl crate::server::configuration::ServerConfiguration {
             exposed_ports: Some(self.convert_allocations_exposed()),
             host_config: Some(bollard::plugin::HostConfig {
                 memory: resources.memory,
-                memory_reservation: resources.memory_reservation,
+                memory_reservation: memory_reservation(&resources),
                 memory_swap: resources.memory_swap,
                 cpu_quota: resources.cpu_quota,
                 cpu_period: resources.cpu_period,
@@ -720,7 +741,7 @@ impl crate::server::configuration::ServerConfiguration {
 
         bollard::plugin::ContainerUpdateBody {
             memory: resources.memory,
-            memory_reservation: resources.memory_reservation,
+            memory_reservation: memory_reservation(&resources),
             memory_swap: resources.memory_swap,
             cpu_quota: resources.cpu_quota,
             cpu_period: resources.cpu_period,
@@ -1095,7 +1116,7 @@ impl DockerExecutor {
 
         bollard::plugin::HostConfig {
             memory: resources.memory,
-            memory_reservation: resources.memory_reservation,
+            memory_reservation: memory_reservation(&resources),
             memory_swap: resources.memory_swap,
             cpu_quota: resources.cpu_quota,
             cpu_period: resources.cpu_period,
@@ -2164,7 +2185,7 @@ impl DockerProcessHandle {
 
         let generation = *NETWORK_RECREATIONS.lock().await;
         let err = match self.docker.start_container(&self.container_id, None).await {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(err) => err,
         };
 
@@ -2226,8 +2247,9 @@ impl DockerProcessHandle {
 
         self.docker
             .start_container(&self.container_id, None)
-            .await
-            .map_err(Into::into)
+            .await?;
+
+        Ok(())
     }
 
     fn get_server(&self) -> Result<Arc<super::super::InnerServer>, anyhow::Error> {
@@ -2730,6 +2752,7 @@ impl super::ProcessHandle for DockerProcessHandle {
                     }),
                 )
                 .await
+                .map(|_| ())
                 .map_err(Into::into),
         }
     }
