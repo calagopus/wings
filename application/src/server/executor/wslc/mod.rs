@@ -357,9 +357,10 @@ impl WslcProcessHandle {
                             }
                             _ => started_at.map(|started_at| {
                                 let now = std::time::Instant::now();
-                                let elapsed = (jiff::Timestamp::now() - started_at)
-                                    .to_std()
-                                    .unwrap_or_default();
+                                let elapsed = std::time::Duration::try_from(
+                                    jiff::Timestamp::now() - started_at,
+                                )
+                                .unwrap_or_default();
 
                                 now.checked_sub(elapsed).unwrap_or(now)
                             }),
