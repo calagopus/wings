@@ -1,6 +1,7 @@
 use crate::routes::ApiError;
-use accept_header::Accept;
 use axum::response::IntoResponse;
+use headers_accept::Accept;
+use mediatype::{MediaType, names};
 use std::str::FromStr;
 
 pub type ApiResponseResult = Result<ApiResponse, ApiResponse>;
@@ -63,21 +64,23 @@ impl ApiResponse {
     }
 
     pub fn new_serialized_with_capacity(body: impl serde::Serialize, capacity: usize) -> Self {
-        const AVAILABLE_SERIALIZERS: &[mime::Mime] =
-            &[mime::APPLICATION_JSON, mime::APPLICATION_MSGPACK];
+        const APPLICATION_JSON: MediaType = MediaType::new(names::APPLICATION, names::JSON);
+        const APPLICATION_MSGPACK: MediaType = MediaType::new(names::APPLICATION, names::MSGPACK);
+        const AVAILABLE_SERIALIZERS: &[MediaType] = &[APPLICATION_JSON, APPLICATION_MSGPACK];
 
         let negotiated = ACCEPT_HEADER
             .try_with(|accept| {
                 accept
                     .as_ref()
-                    .and_then(|accept| accept.negotiate(AVAILABLE_SERIALIZERS).ok())
+                    .and_then(|accept| accept.negotiate(AVAILABLE_SERIALIZERS))
             })
             .ok()
             .flatten()
-            .unwrap_or(mime::APPLICATION_JSON);
+            .cloned()
+            .unwrap_or(APPLICATION_JSON);
 
         let (content_type, body) = match negotiated {
-            m if m.essence_str() == mime::APPLICATION_MSGPACK.essence_str() => {
+            m if m == APPLICATION_MSGPACK => {
                 let mut bytes = Vec::new();
                 let mut se = rmp_serde::Serializer::new(&mut bytes)
                     .with_struct_map()

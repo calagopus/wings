@@ -79,12 +79,13 @@ memchr = "2.7.6"
 aho-corasick = "1.1.3"
 thin-vec = "0.2.14"
 moka = { version = "0.12.12", features = ["future"] }
-ouroboros = "0.18.5"
+self_cell = "1.3.0"
 percent-encoding = "2.3.2"
 positioned-io = { workspace = true }
 rmp-serde = "1.3.1"
-accept-header = "0.2.3"
+headers-accept = "0.3.0"
 mime = "0.3.17"
+mediatype = "0.21.0"
 sntpc-net-tokio = "1.0.1"
 sntpc = { version = "0.11.0", features = ["std"] }
 hex = { workspace = true }

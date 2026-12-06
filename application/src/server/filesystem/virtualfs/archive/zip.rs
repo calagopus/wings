@@ -772,18 +772,20 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
             .ok_or(zip::result::ZipError::FileNotFound)?;
         let size = archive.by_index_raw(index)?.size();
 
-        #[ouroboros::self_referencing]
-        pub struct ZipFileReader {
-            archive: zip::ZipArchive<MultiReader>,
+        type ZipEntry<'a> = zip::read::ZipFile<'a, MultiReader>;
 
-            #[borrows(mut archive)]
-            #[covariant]
-            entry: zip::read::ZipFile<'this, MultiReader>,
-        }
+        self_cell::self_cell!(
+            struct ZipFileReader {
+                owner: self_cell::MutBorrow<zip::ZipArchive<MultiReader>>,
+
+                #[covariant]
+                dependent: ZipEntry,
+            }
+        );
 
         impl std::io::Read for ZipFileReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.with_entry_mut(|entry| entry.read(buf))
+                self.with_dependent_mut(|_, entry| entry.read(buf))
             }
         }
 
@@ -791,9 +793,10 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
             size,
             total_size: size,
             reader_range: None,
-            reader: Box::new(ZipFileReader::try_new(archive, |archive| {
-                archive.by_index(index)
-            })?),
+            reader: Box::new(ZipFileReader::try_new(
+                self_cell::MutBorrow::new(archive),
+                |archive| archive.borrow_mut().by_index(index),
+            )?),
         })
     }
     async fn async_read_file(

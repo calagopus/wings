@@ -39,6 +39,14 @@ pub async fn assignable_host_ips(
         .collect())
 }
 
+/// Resolves an IANA zone name, falling back to a POSIX TZ string like `CET-1CEST,M3.5.0,M10.5.0/3`,
+/// which containers accept as `TZ` too.
+pub fn resolve_timezone(name: &str) -> Option<jiff::tz::TimeZone> {
+    jiff::tz::TimeZone::get(name)
+        .or_else(|_| jiff::tz::TimeZone::posix(name))
+        .ok()
+}
+
 pub fn draw_progress_bar(width: usize, current: f64, total: f64) -> String {
     let progress_percentage = (current / total) * 100.0;
     let formatted_percentage = if progress_percentage.is_finite() {
@@ -1137,5 +1145,38 @@ mod tests {
         assert_eq!(redact_query("token="), "token=<redacted>");
         assert_eq!(redact_query("&&"), "&&");
         assert_eq!(redact_query("token=a=b&x=1"), "token=<redacted>&x=1");
+    }
+
+    // resolve_timezone
+    #[test]
+    fn resolve_timezone_accepts_iana_names_and_posix_strings() {
+        let summer = "2026-07-01T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let winter = "2026-01-15T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
+
+        let berlin = resolve_timezone("Europe/Berlin");
+        let utc = resolve_timezone("UTC");
+        let cet = resolve_timezone("CET-1CEST,M3.5.0,M10.5.0/3");
+        let est = resolve_timezone("EST5EDT,M3.2.0,M11.1.0");
+
+        let berlin = berlin.expect("Europe/Berlin should resolve");
+        assert_eq!(berlin.to_offset(summer).seconds(), 7200);
+        assert_eq!(berlin.to_offset(winter).seconds(), 3600);
+        assert_eq!(
+            utc.expect("UTC should resolve").to_offset(summer).seconds(),
+            0
+        );
+        let cet = cet.expect("CET POSIX string should resolve");
+        assert_eq!(cet.to_offset(summer).seconds(), 7200);
+        assert_eq!(cet.to_offset(winter).seconds(), 3600);
+        let est = est.expect("EST POSIX string should resolve");
+        assert_eq!(est.to_offset(summer).seconds(), -4 * 3600);
+        assert_eq!(est.to_offset(winter).seconds(), -5 * 3600);
+    }
+
+    #[test]
+    fn resolve_timezone_rejects_garbage() {
+        for name in ["Not/AZone", "", "abc def"] {
+            assert!(resolve_timezone(name).is_none(), "{name:?}");
+        }
     }
 }

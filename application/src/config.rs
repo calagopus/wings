@@ -216,6 +216,12 @@ fn system_timezone() -> compact_str::CompactString {
         return name.into();
     }
 
+    if let Ok(tz) = std::env::var("TZ")
+        && crate::utils::resolve_timezone(&tz).is_some()
+    {
+        return tz.into();
+    }
+
     if let Ok(tz) = File::open("/etc/timezone") {
         let mut buf = String::new();
 
@@ -224,11 +230,35 @@ fn system_timezone() -> compact_str::CompactString {
         }
     }
 
-    match std::env::var("TZ") {
-        Ok(tz) if !tz.is_empty() => tz.into(),
-        _ => "UTC".into(),
+    "UTC".into()
+}
+/// The host zone when it uses `offset_seconds` during the year (old defaults captured the host's
+/// offset), else the fixed `Etc/GMT` zone for whole-hour offsets, else the host zone.
+fn offset_timezone(offset_seconds: i32) -> compact_str::CompactString {
+    let host = system_timezone();
+    if let Some(tz) = crate::utils::resolve_timezone(&host) {
+        let now = jiff::Timestamp::now();
+        let half_year_ago = now
+            .checked_sub(jiff::SignedDuration::from_hours(24 * 183))
+            .ok();
+
+        if std::iter::once(now)
+            .chain(half_year_ago)
+            .any(|at| tz.to_offset(at).seconds() == offset_seconds)
+        {
+            return host;
+        }
+    }
+
+    match offset_seconds / 3600 {
+        0 if offset_seconds == 0 => "UTC".into(),
+        hours if offset_seconds % 3600 == 0 && (-12..=14).contains(&hours) => {
+            compact_str::format_compact!("Etc/GMT{:+}", -hours)
+        }
+        _ => host,
     }
 }
+
 #[cfg(unix)]
 fn system_passwd_directory() -> SystemPath {
     SystemPath::new("/run/calagopus-wings/etc")
@@ -1922,7 +1952,7 @@ impl Config {
         }
         if let Some((old, new)) = migrated_offset_timezone {
             tracing::warn!(
-                "migrated system.timezone from the bare offset {old} to {new}, schedules and containers ran on UTC until now"
+                "replaced the bare offset {old} in system.timezone with {new}, bare offsets are not valid timezones so schedules and containers ran on UTC until now"
             );
         }
 
@@ -1985,7 +2015,7 @@ impl Config {
         }
         if let Some((old, new)) = Self::migrate_offset_timezone(&mut new) {
             tracing::warn!(
-                "migrated system.timezone from the bare offset {old} to {new}, schedules and containers ran on UTC until now"
+                "replaced the bare offset {old} in system.timezone with {new}, bare offsets are not valid timezones"
             );
         }
         let (new, _) = crate::env_overrides::apply_to_config(new)?;
@@ -2225,16 +2255,19 @@ impl Config {
     }
 
     fn migrate_offset_timezone(cfg: &mut InnerConfig) -> Option<(String, String)> {
-        let is_offset = matches!(
-            cfg.system.timezone.as_bytes(),
-            [b'+' | b'-', h1, h2, b':', m1, m2] if [h1, h2, m1, m2].iter().all(|byte| byte.is_ascii_digit())
-        );
-        if !is_offset {
+        let &[sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] = cfg.system.timezone.as_bytes() else {
+            return None;
+        };
+        if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
             return None;
         }
 
+        let digit = |byte: u8| i32::from(byte - b'0');
+        let seconds = (digit(h1) * 10 + digit(h2)) * 3600 + (digit(m1) * 10 + digit(m2)) * 60;
+        let seconds = if sign == b'-' { -seconds } else { seconds };
+
         let old = cfg.system.timezone.to_string();
-        cfg.system.timezone = system_timezone();
+        cfg.system.timezone = offset_timezone(seconds);
 
         Some((old, cfg.system.timezone.to_string()))
     }
@@ -2931,6 +2964,67 @@ mod tests {
 
         assert!(Config::migrate_legacy_limits(&mut cfg));
         assert_eq!(cfg.limits.server_concurrent_pulls, 5);
+    }
+
+    // offset_timezone
+    fn offset_timezone_matches_host(name: &str, offset_seconds: i32) -> bool {
+        let tz = crate::utils::resolve_timezone(name)
+            .unwrap_or_else(|| panic!("{name:?} should resolve"));
+        let now = jiff::Timestamp::now();
+        let half_year_ago = now
+            .checked_sub(jiff::SignedDuration::from_hours(24 * 183))
+            .unwrap();
+
+        [now, half_year_ago]
+            .into_iter()
+            .any(|ts| tz.to_offset(ts).seconds() == offset_seconds)
+    }
+
+    #[test]
+    fn offset_timezone_maps_whole_hours_to_etc_gmt_with_inverted_sign() {
+        for (offset, expected, inverted) in [
+            (3600, "Etc/GMT-1", "Etc/GMT+1"),
+            (-18000, "Etc/GMT+5", "Etc/GMT-5"),
+            (50400, "Etc/GMT-14", "Etc/GMT+14"),
+            (-43200, "Etc/GMT+12", "Etc/GMT-12"),
+        ] {
+            let name = offset_timezone(offset);
+
+            assert_ne!(name, inverted, "{offset}");
+            assert!(
+                name == expected || offset_timezone_matches_host(&name, offset),
+                "{offset} -> {name:?}"
+            );
+            assert!(
+                crate::utils::resolve_timezone(&name).is_some(),
+                "{offset} -> {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn offset_timezone_maps_zero_to_utc() {
+        let name = offset_timezone(0);
+
+        assert!(
+            name == "UTC" || offset_timezone_matches_host(&name, 0),
+            "{name:?}"
+        );
+        assert!(crate::utils::resolve_timezone(&name).is_some(), "{name:?}");
+    }
+
+    #[test]
+    fn offset_timezone_falls_back_to_a_named_zone_for_unmappable_offsets() {
+        for (offset, forbidden) in [(19800, "Etc/GMT-5"), (54000, "Etc/GMT-15")] {
+            let name = offset_timezone(offset);
+
+            assert_ne!(name, forbidden, "{offset}");
+            assert!(!name.starts_with(['+', '-']), "{offset} -> {name:?}");
+            assert!(
+                crate::utils::resolve_timezone(&name).is_some(),
+                "{offset} -> {name:?}"
+            );
+        }
     }
 
     // migrate_offset_timezone

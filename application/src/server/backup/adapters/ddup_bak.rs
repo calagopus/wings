@@ -26,7 +26,7 @@ use crate::{
 use ddup_bak::archive::entries::Entry;
 use ignore::WalkBuilder;
 use itaf::encoder::{EncoderOptions, ItafEncoder, Metadata};
-use sha1::Digest;
+use sha2::Digest;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -537,7 +537,7 @@ impl BackupCreateExt for DdupBakBackup {
             (_, Ok(Err(err))) => return Err(err),
         };
 
-        let mut sha1 = sha1::Sha1::new();
+        let mut hasher = sha2::Sha256::new();
         let mut file = tokio::fs::File::open(path).await?;
 
         let mut buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
@@ -547,16 +547,16 @@ impl BackupCreateExt for DdupBakBackup {
                 break;
             }
 
-            sha1.safe_update(&buffer, bytes_read)?;
+            hasher.safe_update(&buffer, bytes_read)?;
         }
 
         Ok(RawServerBackup {
             checksum: format!(
                 "{}-{}",
                 file.metadata().await?.len(),
-                hex::encode(sha1.finalize())
+                hex::encode(hasher.finalize())
             ),
-            checksum_type: "ddup-sha1".into(),
+            checksum_type: "ddup-sha256".into(),
             size: total_size,
             files: total_files,
             successful: true,
@@ -658,7 +658,7 @@ impl BackupStreamCreateExt for DdupBakBackup {
 
         let total_size = result?;
 
-        let mut sha1 = sha1::Sha1::new();
+        let mut hasher = sha2::Sha256::new();
         let mut file = tokio::fs::File::open(path).await?;
 
         let mut buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
@@ -668,16 +668,16 @@ impl BackupStreamCreateExt for DdupBakBackup {
                 break;
             }
 
-            sha1.safe_update(&buffer, bytes_read)?;
+            hasher.safe_update(&buffer, bytes_read)?;
         }
 
         Ok(RawServerBackup {
             checksum: format!(
                 "{}-{}",
                 file.metadata().await?.len(),
-                hex::encode(sha1.finalize())
+                hex::encode(hasher.finalize())
             ),
-            checksum_type: "ddup-sha1".into(),
+            checksum_type: "ddup-sha256".into(),
             size: total_size,
             files: 0,
             successful: true,

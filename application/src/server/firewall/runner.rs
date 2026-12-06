@@ -533,6 +533,7 @@ async fn force_remove(docker: &bollard::Docker, id: &str) -> Result<(), anyhow::
         .remove_container(
             id,
             Some(bollard::query_parameters::RemoveContainerOptions {
+                v: true,
                 force: true,
                 ..Default::default()
             }),

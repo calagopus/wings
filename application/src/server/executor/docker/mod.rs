@@ -917,6 +917,7 @@ impl DockerExt for bollard::Docker {
             .remove_container(
                 container_id,
                 Some(bollard::query_parameters::RemoveContainerOptions {
+                    v: true,
                     force: true,
                     ..Default::default()
                 }),

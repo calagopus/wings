@@ -698,11 +698,11 @@ impl Schedule {
                                     .as_deref()
                                     .map_or_else(
                                         || {
-                                            jiff::tz::TimeZone::get(
+                                            crate::utils::resolve_timezone(
                                                 &server.app_state.config.load().system.timezone,
                                             )
                                         },
-                                        jiff::tz::TimeZone::get,
+                                        crate::utils::resolve_timezone,
                                     )
                                     .unwrap_or(jiff::tz::TimeZone::UTC);
                                 drop(timezone_lock);
