@@ -263,6 +263,16 @@ impl WalkEntry {
         }
     }
 
+    pub fn open_with(
+        &self,
+        options: cap_std::fs::OpenOptions,
+    ) -> Result<std::fs::File, std::io::Error> {
+        match &self.source {
+            StatSource::Entry(entry) => Ok(entry.open_with(&options)?.into_std()),
+            StatSource::Path(cap_filesystem) => cap_filesystem.open_with(&self.path, options),
+        }
+    }
+
     pub async fn async_metadata(&self) -> Result<cap_std::fs::Metadata, std::io::Error> {
         match &self.source {
             StatSource::Entry(entry) => entry.metadata(),

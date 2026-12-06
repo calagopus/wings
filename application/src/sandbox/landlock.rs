@@ -16,7 +16,7 @@ impl SandboxLayer for Landlock {
 
     fn apply(&self, state: &mut SandboxState) -> Result<Outcome, anyhow::Error> {
         let access = AccessFs::from_all(ABI_VERSION);
-        let directory = PathFd::new(".").context("failed to open the database directory")?;
+        let directory = PathFd::new(".").context("failed to open the working directory")?;
         let status = Ruleset::default()
             .handle_access(access)?
             .create()?

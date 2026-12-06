@@ -1,85 +1,34 @@
-mod bounding_set;
-mod chroot;
-mod drop_user;
-mod landlock;
-mod privilege_lock;
-mod rlimits;
-mod user_namespace;
+use crate::{
+    sandbox::{
+        SandboxLayer, bounding_set::BoundingSet, chroot::Chroot, drop_user::DropUser,
+        landlock::Landlock, privilege_lock::PrivilegeLock, rlimits::Rlimits,
+        user_namespace::UserNamespace,
+    },
+    server::filesystem::sqlite::{QUERY_DEADLINE, QUERY_MEMORY_LIMIT},
+};
+use rustix::{process::Resource, thread::CapabilitySet};
 
-use anyhow::Context;
-use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
-pub struct SandboxUser {
-    pub uid: u32,
-    pub gid: u32,
-}
-
-pub enum Outcome {
-    Applied,
-    Skipped(String),
-}
-
-pub struct SandboxState {
-    pub user: SandboxUser,
-    pub confined: bool,
-    pub user_namespace: bool,
-}
-
-pub trait SandboxLayer {
-    fn name(&self) -> &'static str;
-    fn apply(&self, state: &mut SandboxState) -> Result<Outcome, anyhow::Error>;
-}
+pub use crate::sandbox::{SandboxReport, SandboxUser};
 
 const LAYERS: &[&dyn SandboxLayer] = &[
-    &rlimits::Rlimits,
-    &chroot::Chroot,
-    &user_namespace::UserNamespace,
-    &landlock::Landlock,
-    &bounding_set::BoundingSet,
-    &drop_user::DropUser,
-    &privilege_lock::PrivilegeLock,
+    &Rlimits(&[
+        (Resource::Data, 2 * QUERY_MEMORY_LIMIT),
+        (Resource::Cpu, 2 * QUERY_DEADLINE.as_secs()),
+        (Resource::Core, 0),
+        (Resource::Nofile, 32),
+    ]),
+    &Chroot,
+    &UserNamespace,
+    &Landlock,
+    &BoundingSet {
+        keep: CapabilitySet::empty(),
+    },
+    &DropUser,
+    &PrivilegeLock,
 ];
 
-#[derive(Serialize, Deserialize, Default, Debug)]
-pub struct SandboxReport {
-    pub applied: Vec<String>,
-    pub skipped: Vec<(String, String)>,
-}
-
-impl SandboxReport {
-    pub fn confined(&self) -> bool {
-        let confining: [&dyn SandboxLayer; 3] = [
-            &chroot::Chroot,
-            &user_namespace::UserNamespace,
-            &landlock::Landlock,
-        ];
-
-        self.applied
-            .iter()
-            .any(|layer| confining.iter().any(|confining| confining.name() == layer))
-    }
-}
-
 pub fn apply(user: SandboxUser) -> Result<SandboxReport, anyhow::Error> {
-    let mut state = SandboxState {
-        user,
-        confined: false,
-        user_namespace: false,
-    };
-    let mut report = SandboxReport::default();
-
-    for layer in LAYERS {
-        match layer
-            .apply(&mut state)
-            .with_context(|| format!("failed to apply the {} sandbox layer", layer.name()))?
-        {
-            Outcome::Applied => report.applied.push(layer.name().to_owned()),
-            Outcome::Skipped(reason) => report.skipped.push((layer.name().to_owned(), reason)),
-        }
-    }
-
-    Ok(report)
+    crate::sandbox::apply(LAYERS, user)
 }
 
 #[cfg(test)]
@@ -252,10 +201,7 @@ mod tests {
             message.contains("failed to apply the server user sandbox layer"),
             "{message}"
         );
-        assert!(
-            message.contains("refusing to run queries as root"),
-            "{message}"
-        );
+        assert!(message.contains("refusing to run as root"), "{message}");
     }
 
     #[test]

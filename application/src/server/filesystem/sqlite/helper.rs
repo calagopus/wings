@@ -2,6 +2,7 @@ use super::{
     QUERY_BUSY_TIMEOUT, QUERY_DEADLINE, QUERY_MEMORY_LIMIT, QueryResultSet,
     sandbox::{self, SandboxReport, SandboxUser},
 };
+use crate::sandbox::JEMALLOC_CONF_ENV;
 use anyhow::{Context, bail, ensure};
 use rusqlite::{OpenFlags, ffi};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,6 @@ use tokio::io::AsyncWriteExt;
 
 pub const HELPER_ARG: &str = "__wings-sqlite";
 const DIRECTORY_FD_ENV: &str = "WINGS_SQLITE_DIRECTORY_FD";
-const JEMALLOC_CONF_ENV: (&str, &str) = ("_RJEM_MALLOC_CONF", "background_thread:false");
 
 #[derive(Serialize, Deserialize)]
 enum Task {
@@ -649,10 +649,7 @@ mod tests {
             match fixture.spawn_with(user, task, None, QUERY_DEADLINE) {
                 Err(error) => {
                     let message = format!("{error:#}");
-                    assert!(
-                        message.contains("refusing to run queries as root"),
-                        "{message}"
-                    );
+                    assert!(message.contains("refusing to run as root"), "{message}");
                 }
                 Ok(_) => panic!("{user:?}: helper did not fail"),
             }

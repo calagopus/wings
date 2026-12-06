@@ -14,9 +14,10 @@ use crate::{
         },
         filesystem::{
             archive::StreamableArchiveFormat,
-            cap::FileType,
+            cap::{CapFilesystem, FileType, WalkEntry},
             virtualfs::{
-                ByteRange, VirtualReadableFilesystem, archive::ddup_bak::VirtualDdupBakArchive,
+                ByteRange, IgnoreVerdict, IsIgnoredFn, VirtualReadableFilesystem,
+                archive::ddup_bak::VirtualDdupBakArchive,
             },
         },
     },
@@ -33,6 +34,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 use tokio::{io::AsyncReadExt, sync::RwLock};
 
@@ -83,6 +85,95 @@ pub async fn get_repository(
 
         Ok(repository)
     }
+}
+
+struct CapWalkEntry {
+    entry: WalkEntry,
+    filesystem: CapFilesystem,
+}
+
+impl ddup_bak::walk::WalkEntry for CapWalkEntry {
+    fn path(&self) -> &Path {
+        &self.entry.path
+    }
+
+    fn metadata(&self) -> std::io::Result<ddup_bak::walk::EntryMetadata> {
+        let metadata = self.entry.metadata()?;
+        let file_type = metadata.file_type();
+
+        Ok(ddup_bak::walk::EntryMetadata {
+            kind: if file_type.is_file() {
+                ddup_bak::walk::EntryKind::File
+            } else if file_type.is_dir() {
+                ddup_bak::walk::EntryKind::Directory
+            } else if file_type.is_symlink() {
+                ddup_bak::walk::EntryKind::Symlink
+            } else {
+                ddup_bak::walk::EntryKind::Other
+            },
+            mode: crate::server::filesystem::raw_mode(&metadata).into(),
+            #[cfg(unix)]
+            owner: {
+                use cap_std::fs::MetadataExt;
+
+                (metadata.uid(), metadata.gid())
+            },
+            #[cfg(not(unix))]
+            owner: (0, 0),
+            mtime: metadata
+                .modified()
+                .map_or(SystemTime::UNIX_EPOCH, |modified| modified.into_std()),
+        })
+    }
+
+    fn open(&self) -> std::io::Result<std::fs::File> {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+
+            options.custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            );
+        }
+
+        self.entry.open_with(options)
+    }
+
+    fn read_link(&self) -> std::io::Result<PathBuf> {
+        self.filesystem.read_link_contents(&self.entry.path)
+    }
+
+    fn target_is_dir(&self) -> bool {
+        self.filesystem
+            .metadata(&self.entry.path)
+            .is_ok_and(|metadata| metadata.is_dir())
+    }
+}
+
+fn walk_entries(
+    filesystem: &CapFilesystem,
+    ignore: crate::server::filesystem::ignore_list::IgnoreList,
+) -> Result<impl Iterator<Item = std::io::Result<CapWalkEntry>> + use<>, std::io::Error> {
+    let mut walker = filesystem
+        .walk_dir(Path::new(""))?
+        .with_is_ignored(IsIgnoredFn::from(move |file_type, path| {
+            ignore
+                .verdict(file_type, path)
+                .reachable(file_type)
+                .map_or(IgnoreVerdict::Skip, IgnoreVerdict::Keep)
+        }));
+    let filesystem = filesystem.clone();
+
+    Ok(
+        std::iter::from_fn(move || walker.next_entry()).map(move |entry| {
+            entry.map(|entry| CapWalkEntry {
+                entry,
+                filesystem: filesystem.clone(),
+            })
+        }),
+    )
 }
 
 fn calculate_entry_size(total_size: &mut u64, total_files: &mut u64, entry: &Entry) {
@@ -379,32 +470,9 @@ impl BackupCreateExt for DdupBakBackup {
         let server = server.clone();
         let archive_task =
             tokio::task::spawn_blocking(move || -> Result<(u64, u64), anyhow::Error> {
-                let base_path = server.filesystem.base_path.clone();
-
-                let archive = repository.create_archive_with_abort(
+                let archive = repository.create_archive_from_walker(
                     &uuid.to_string(),
-                    Some(
-                        WalkBuilder::new(&server.filesystem.base_path)
-                            .filter_entry(move |entry| {
-                                let Ok(relative) = entry.path().strip_prefix(&*base_path) else {
-                                    return true;
-                                };
-                                let file_type =
-                                    entry.file_type().map_or(FileType::Unknown, FileType::from);
-
-                                ignore
-                                    .verdict(file_type, relative.to_path_buf())
-                                    .descend()
-                                    .is_some()
-                            })
-                            .ignore(false)
-                            .git_ignore(false)
-                            .follow_links(false)
-                            .git_global(false)
-                            .hidden(false)
-                            .build(),
-                    ),
-                    Some(&server.filesystem.base_path),
+                    walk_entries(&server.filesystem, ignore)?,
                     None,
                     Some({
                         let compression_format = server
@@ -1014,5 +1082,140 @@ impl BackupCleanExt for DdupBakBackup {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::filesystem::ignore_list::IgnoreList;
+    use ddup_bak::{repository::Repository, walk::WalkEntry as _};
+
+    struct Sandbox {
+        dir: tempfile::TempDir,
+        filesystem: CapFilesystem,
+        repository: Repository,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("server")).unwrap();
+            std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+            let filesystem = CapFilesystem::new_blocking(&dir.path().join("server")).unwrap();
+            let repository = Repository::new(&dir.path().join("repo"), 4096, 0, None).unwrap();
+
+            Self {
+                dir,
+                filesystem,
+                repository,
+            }
+        }
+
+        fn server(&self) -> PathBuf {
+            self.dir.path().join("server")
+        }
+
+        fn outside(&self) -> PathBuf {
+            self.dir.path().join("outside")
+        }
+
+        fn backup(
+            &self,
+            entries: impl IntoIterator<Item = std::io::Result<CapWalkEntry>>,
+        ) -> std::io::Result<PathBuf> {
+            self.repository
+                .create_archive_from_walker("backup", entries, None, None, None, 2)?;
+            let restored = self.dir.path().join("restored");
+            self.repository
+                .restore_archive_to("backup", &restored, None, None, 2)?;
+
+            Ok(restored)
+        }
+    }
+
+    fn take_until(
+        entries: &mut impl Iterator<Item = std::io::Result<CapWalkEntry>>,
+        path: &str,
+    ) -> (Vec<std::io::Result<CapWalkEntry>>, CapWalkEntry) {
+        let mut taken = Vec::new();
+        for entry in entries.by_ref() {
+            let entry = entry.unwrap();
+            if entry.entry.path == Path::new(path) {
+                return (taken, entry);
+            }
+            taken.push(Ok(entry));
+        }
+
+        panic!("walk never yielded {path}");
+    }
+
+    fn relative_paths(root: &Path, dir: &Path, paths: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            paths.push(path.strip_prefix(root).unwrap().to_path_buf());
+            if path.is_dir() {
+                relative_paths(root, &path, paths);
+            }
+        }
+    }
+
+    // walk_entries
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_swapped_for_a_symlink_after_listing_never_archives_host_files() {
+        let sandbox = Sandbox::new();
+        std::fs::create_dir(sandbox.server().join("a")).unwrap();
+        std::fs::write(sandbox.server().join("a/x"), "tenant").unwrap();
+        std::fs::write(sandbox.outside().join("x"), "host secret").unwrap();
+
+        let mut entries = walk_entries(&sandbox.filesystem, IgnoreList::empty()).unwrap();
+        let (mut taken, target) = take_until(&mut entries, "a/x");
+        std::fs::rename(sandbox.server().join("a"), sandbox.server().join("moved")).unwrap();
+        std::os::unix::fs::symlink(sandbox.outside(), sandbox.server().join("a")).unwrap();
+        taken.push(Ok(target));
+
+        if let Ok(restored) = sandbox.backup(taken.into_iter().chain(entries)) {
+            assert_eq!(
+                std::fs::read_to_string(restored.join("a/x")).unwrap(),
+                "tenant"
+            );
+        }
+    }
+
+    #[test]
+    fn reincluded_children_keep_their_parent_and_nothing_else() {
+        let sandbox = Sandbox::new();
+        std::fs::create_dir(sandbox.server().join("keep")).unwrap();
+        std::fs::write(sandbox.server().join("keep/file"), "kept").unwrap();
+        std::fs::write(sandbox.server().join("keep/other"), "dropped").unwrap();
+        std::fs::write(sandbox.server().join("drop"), "dropped").unwrap();
+
+        let ignore = IgnoreList::from_lines(["/*", "!/keep/file"]).unwrap();
+        let restored = sandbox
+            .backup(walk_entries(&sandbox.filesystem, ignore).unwrap())
+            .unwrap();
+
+        let mut paths = Vec::new();
+        relative_paths(&restored, &restored, &mut paths);
+        paths.sort();
+        assert_eq!(paths, [PathBuf::from("keep"), PathBuf::from("keep/file")]);
+    }
+
+    // CapWalkEntry
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_a_file_swapped_for_an_outside_symlink() {
+        let sandbox = Sandbox::new();
+        std::fs::write(sandbox.server().join("f"), "tenant").unwrap();
+        std::fs::write(sandbox.outside().join("secret"), "host secret").unwrap();
+
+        let mut entries = walk_entries(&sandbox.filesystem, IgnoreList::empty()).unwrap();
+        let (_, entry) = take_until(&mut entries, "f");
+        std::fs::remove_file(sandbox.server().join("f")).unwrap();
+        std::os::unix::fs::symlink(sandbox.outside().join("secret"), sandbox.server().join("f"))
+            .unwrap();
+
+        assert!(entry.open().is_err());
     }
 }

@@ -261,6 +261,50 @@ impl KopiaBackup {
         command
     }
 
+    #[cfg(target_os = "linux")]
+    fn get_sandboxed_command(
+        config_file: &Path,
+        cache_dir: &Path,
+        remote: &KopiaBackupConfiguration,
+        source_path: &Path,
+    ) -> Result<(tokio::process::Command, impl FnOnce() + use<>), anyhow::Error> {
+        use crate::sandbox::{
+            exec::SandboxRequest,
+            mount_namespace::{Bind, MountNamespace},
+        };
+
+        let mut mount_namespace = MountNamespace::system();
+        mount_namespace.binds.extend([
+            Bind::read_only(source_path),
+            Bind::read_only(config_file),
+            Bind::writable(cache_dir),
+        ]);
+        let request = SandboxRequest {
+            mount_namespace: Some(mount_namespace),
+            ..Default::default()
+        }
+        .keep_capabilities(rustix::thread::CapabilitySet::DAC_READ_SEARCH);
+
+        let (mut command, report) = crate::sandbox::exec::command("kopia", &request)?;
+        command
+            .env("KOPIA_PASSWORD", &remote.password)
+            .env("TZ", "UTC")
+            .arg("--config-file")
+            .arg(config_file);
+
+        Ok((command, move || report.watch("kopia snapshot create")))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn get_sandboxed_command(
+        config_file: &Path,
+        _cache_dir: &Path,
+        remote: &KopiaBackupConfiguration,
+        _source_path: &Path,
+    ) -> Result<(tokio::process::Command, impl FnOnce() + use<>), anyhow::Error> {
+        Ok((Self::get_tokio_command(config_file, remote), || {}))
+    }
+
     fn parse_human_bytes(value: &str) -> Option<u64> {
         let value = value.trim();
         let (number, unit) = value.split_once(' ').unwrap_or((value, "B"));
@@ -385,6 +429,7 @@ impl KopiaBackup {
             .arg(hostname)
             .arg("--cache-directory")
             .arg(cache_dir)
+            .arg("--no-persist-credentials")
             .output()
             .await?;
 
@@ -619,43 +664,48 @@ impl BackupCreateExt for KopiaBackup {
             }
         }
 
-        let mut command = Self::get_tokio_command(&config_file, &remote);
-        command
-            .arg("--progress")
-            .arg("--progress-update-interval")
-            .arg("1s")
-            .arg("--progress-estimation-type")
-            .arg("rough")
-            .arg("snapshot")
-            .arg("create")
-            .arg(&source_path)
-            .arg("--json")
-            .arg("--description")
-            .arg(format!("wings backup {uuid}"));
+        let snapshot_command = || {
+            let (mut command, after_spawn) =
+                Self::get_sandboxed_command(&config_file, &cache_dir, &remote, &source_path)?;
+            command
+                .arg("--progress")
+                .arg("--progress-update-interval")
+                .arg("1s")
+                .arg("--progress-estimation-type")
+                .arg("rough")
+                .arg("snapshot")
+                .arg("create")
+                .arg(&source_path)
+                .arg("--json")
+                .arg("--description")
+                .arg(format!("wings backup {uuid}"));
 
-        let create_threads = server
-            .app_state
-            .config
-            .load()
-            .system
-            .backups
-            .kopia
-            .create_threads;
-        if create_threads > 0 {
-            command.arg(format!("--parallel={create_threads}"));
-        }
+            let create_threads = server
+                .app_state
+                .config
+                .load()
+                .system
+                .backups
+                .kopia
+                .create_threads;
+            if create_threads > 0 {
+                command.arg(format!("--parallel={create_threads}"));
+            }
 
-        command
-            .arg("--tags")
-            .arg(format!("{BACKUP_UUID_TAG}:{uuid}"));
-        for (key, value) in &remote.tags {
-            command.arg("--tags").arg(format!("{key}:{value}"));
-        }
+            command
+                .arg("--tags")
+                .arg(format!("{BACKUP_UUID_TAG}:{uuid}"));
+            for (key, value) in &remote.tags {
+                command.arg("--tags").arg(format!("{key}:{value}"));
+            }
 
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+
+            Ok::<_, anyhow::Error>((command, after_spawn))
+        };
 
         let retry_limit = server
             .app_state
@@ -669,7 +719,9 @@ impl BackupCreateExt for KopiaBackup {
             let mut attempt = 0;
 
             loop {
+                let (mut command, after_spawn) = snapshot_command()?;
                 let mut child = command.spawn()?;
+                after_spawn();
 
                 let progress_task = {
                     let progress = progress.clone();

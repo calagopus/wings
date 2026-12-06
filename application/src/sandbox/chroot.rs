@@ -19,7 +19,7 @@ impl SandboxLayer for Chroot {
             ));
         }
 
-        rustix::process::chroot(".").context("failed to chroot into the database directory")?;
+        rustix::process::chroot(".").context("failed to chroot into the working directory")?;
         rustix::process::chdir("/").context("failed to enter the new root")?;
         state.confined = true;
 

@@ -282,7 +282,7 @@ pub enum RenameParents {
 }
 
 #[inline]
-fn raw_mode(metadata: &Metadata) -> u32 {
+pub fn raw_mode(metadata: &Metadata) -> u32 {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;

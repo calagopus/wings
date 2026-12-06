@@ -40,14 +40,14 @@ sevenz-rust2 = { version = "0.27.0", features = ["deflate", "compress", "brotli"
 flate2 = { version = "1.1.1", default-features = false, features = ["zlib-ng"] }
 sha2 = { workspace = true }
 hmac = "0.13.0"
-ddup-bak = "0.12.1"
+ddup-bak = "0.13.0"
 infer = "0.22.0"
 rustls = { workspace = true }
 bytes = { workspace = true }
 ignore = "0.4.23"
 sha1 = "0.11.0"
 futures = { workspace = true }
-russh = "0.65.0"
+russh = "0.66.0"
 russh-sftp = "4.0.0"
 md5 = "0.8.0"
 human_bytes = "0.4.3"
@@ -107,7 +107,7 @@ qbsdiff = "1.4.4"
 
 [target.'cfg(unix)'.dependencies]
 tundra-common = { git = "https://github.com/calagopus/tundra.git" }
-rustix = { version = "1.0.7", features = ["fs", "process", "net", "thread"] }
+rustix = { version = "1.0.7", features = ["fs", "mount", "process", "net", "thread"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

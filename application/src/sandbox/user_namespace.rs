@@ -40,7 +40,7 @@ impl SandboxLayer for UserNamespace {
         }
 
         rustix::process::chroot(".")
-            .context("failed to chroot into the database directory inside the user namespace")?;
+            .context("failed to chroot into the working directory inside the user namespace")?;
         rustix::process::chdir("/").context("failed to enter the new root")?;
         state.confined = true;
 

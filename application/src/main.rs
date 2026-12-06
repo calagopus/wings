@@ -36,6 +36,8 @@ mod payload;
 mod remote;
 mod response;
 mod routes;
+#[cfg(target_os = "linux")]
+mod sandbox;
 mod server;
 mod setup;
 mod ssh;
@@ -1174,6 +1176,11 @@ fn main() {
     {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         std::process::exit(server::filesystem::sqlite::helper_main(&args));
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(sandbox::exec::HELPER_ARG.as_ref()) {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(sandbox::exec::helper_main(&args));
     }
 
     #[cfg(windows)]

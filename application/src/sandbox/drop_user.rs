@@ -31,7 +31,7 @@ impl SandboxLayer for DropUser {
 pub(super) fn enter_server_user(state: &SandboxState) -> Result<(), anyhow::Error> {
     ensure!(
         state.user.uid != 0 && state.user.gid != 0,
-        "refusing to run queries as root"
+        "refusing to run as root"
     );
     let uid = Uid::from_raw_unchecked(state.user.uid);
     let gid = Gid::from_raw_unchecked(state.user.gid);
