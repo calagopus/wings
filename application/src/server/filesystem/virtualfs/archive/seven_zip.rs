@@ -65,7 +65,7 @@ impl CmpSortExt for sevenz_rust2::ArchiveEntry {
 pub struct VirtualSevenZipArchive {
     pub server: crate::server::Server,
     pub archive: Arc<sevenz_rust2::Archive>,
-    pub archive_created: chrono::DateTime<chrono::Utc>,
+    pub archive_created: jiff::Timestamp,
     pub mime_cache: moka::sync::Cache<usize, MimeCacheValue>,
     pub reader: MultiReader,
     pub sizes: Arc<crate::server::filesystem::usage::DiskUsage>,
@@ -77,7 +77,7 @@ impl VirtualSevenZipArchive {
     pub fn new(
         server: crate::server::Server,
         archive: Arc<sevenz_rust2::Archive>,
-        archive_created: chrono::DateTime<chrono::Utc>,
+        archive_created: jiff::Timestamp,
         reader: MultiReader,
     ) -> Self {
         let mut sizes = crate::server::filesystem::usage::DiskUsage::default();
@@ -141,9 +141,10 @@ impl VirtualSevenZipArchive {
         Ok(Self::new(
             server,
             Arc::new(archive),
-            metadata
-                .created()
-                .map_or_else(|_| Default::default(), |dt| dt.into_std().into()),
+            metadata.created().map_or_else(
+                |_| Default::default(),
+                |dt| jiff::Timestamp::try_from(dt.into_std()).unwrap_or_default(),
+            ),
             reader,
         ))
     }
@@ -156,7 +157,7 @@ impl VirtualSevenZipArchive {
     }
 
     fn virtual_directory_entry(
-        archive_created: &chrono::DateTime<chrono::Utc>,
+        archive_created: &jiff::Timestamp,
         path: &Path,
         sizes: &crate::server::filesystem::usage::DiskUsage,
     ) -> DirectoryEntry {
@@ -188,7 +189,7 @@ impl VirtualSevenZipArchive {
 
     #[allow(clippy::too_many_arguments)]
     fn seven_zip_entry_to_directory_entry(
-        archive_created: &chrono::DateTime<chrono::Utc>,
+        archive_created: &jiff::Timestamp,
         path: &Path,
         entry_index: usize,
         mime_cache: &moka::sync::Cache<usize, MimeCacheValue>,
@@ -246,12 +247,14 @@ impl VirtualSevenZipArchive {
             r#virtual: true,
             mime: detected_mime.mime,
             modified: if entry.has_last_modified_date {
-                std::time::SystemTime::from(entry.last_modified_date).into()
+                jiff::Timestamp::try_from(std::time::SystemTime::from(entry.last_modified_date))
+                    .unwrap_or_default()
             } else {
                 Default::default()
             },
             created: if entry.has_creation_date {
-                std::time::SystemTime::from(entry.creation_date).into()
+                jiff::Timestamp::try_from(std::time::SystemTime::from(entry.creation_date))
+                    .unwrap_or(*archive_created)
             } else {
                 *archive_created
             },
@@ -1259,9 +1262,7 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                                     .large_file(true);
 
                             if entry.has_last_modified_date {
-                                let mtime: chrono::DateTime<chrono::Utc> = chrono::DateTime::from(
-                                    std::time::SystemTime::from(entry.last_modified_date),
-                                );
+                                let mtime = std::time::SystemTime::from(entry.last_modified_date);
 
                                 if let Some(mtime) =
                                     crate::server::filesystem::archive::zip_datetime(mtime)

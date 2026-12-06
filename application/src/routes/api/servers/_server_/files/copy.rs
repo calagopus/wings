@@ -123,7 +123,7 @@ mod post {
                 }
 
                 if i == 50 {
-                    let timestamp = chrono::Utc::now().to_rfc3339();
+                    let timestamp = jiff::Timestamp::now().to_string();
                     suffix = compact_str::format_compact!(" copy.{timestamp}");
 
                     let final_name = compact_str::format_compact!("{base_name}{suffix}{extension}");
@@ -205,7 +205,7 @@ mod post {
                 crate::server::filesystem::operations::FilesystemOperation::Copy {
                     path: path.clone(),
                     destination_path: file_name,
-                    start_time: chrono::Utc::now(),
+                    start_time: jiff::Timestamp::now(),
                     bytes_processed: bytes_processed.clone(),
                     bytes_total: bytes_total.clone(),
                     files_processed: files_processed.clone(),

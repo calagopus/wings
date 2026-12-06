@@ -2929,7 +2929,7 @@ impl Filesystem {
             symlink: metadata.is_symlink(),
             r#virtual: options.r#virtual,
             mime: detected_mime.mime,
-            modified: chrono::DateTime::from_timestamp(
+            modified: jiff::Timestamp::new(
                 metadata
                     .modified()
                     .map(|t| {
@@ -2941,8 +2941,9 @@ impl Filesystem {
                     .as_secs() as i64,
                 0,
             )
+            .ok()
             .unwrap_or_default(),
-            created: chrono::DateTime::from_timestamp(
+            created: jiff::Timestamp::new(
                 metadata
                     .created()
                     .map(|t| {
@@ -2954,6 +2955,7 @@ impl Filesystem {
                     .as_secs() as i64,
                 0,
             )
+            .ok()
             .unwrap_or_default(),
         }
     }

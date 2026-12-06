@@ -148,9 +148,9 @@ pub struct DirectoryEntry {
     pub r#virtual: bool,
     pub mime: &'static str,
     #[serde(serialize_with = "serialize_utc_seconds")]
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
     #[serde(serialize_with = "serialize_utc_seconds")]
-    pub modified: chrono::DateTime<chrono::Utc>,
+    pub modified: jiff::Timestamp,
 }
 
 #[derive(ToSchema, Serialize)]
@@ -168,23 +168,22 @@ pub struct DirectorySizes {
 }
 
 fn serialize_utc_seconds<S: serde::Serializer>(
-    datetime: &chrono::DateTime<chrono::Utc>,
+    datetime: &jiff::Timestamp,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    use chrono::{Datelike, Timelike};
-
-    if datetime.nanosecond() != 0 || !(0..=9999).contains(&datetime.year()) {
+    let civil = jiff::tz::Offset::UTC.to_datetime(*datetime);
+    if civil.subsec_nanosecond() != 0 || civil.year() < 0 {
         return datetime.serialize(serializer);
     }
 
     let two_digits = |value: u32| [b'0' + (value / 10 % 10) as u8, b'0' + (value % 10) as u8];
-    let [y0, y1] = two_digits(datetime.year() as u32 / 100);
-    let [y2, y3] = two_digits(datetime.year() as u32);
-    let [mo0, mo1] = two_digits(datetime.month());
-    let [d0, d1] = two_digits(datetime.day());
-    let [h0, h1] = two_digits(datetime.hour());
-    let [mi0, mi1] = two_digits(datetime.minute());
-    let [s0, s1] = two_digits(datetime.second());
+    let [y0, y1] = two_digits(civil.year() as u32 / 100);
+    let [y2, y3] = two_digits(civil.year() as u32);
+    let [mo0, mo1] = two_digits(civil.month() as u32);
+    let [d0, d1] = two_digits(civil.day() as u32);
+    let [h0, h1] = two_digits(civil.hour() as u32);
+    let [mi0, mi1] = two_digits(civil.minute() as u32);
+    let [s0, s1] = two_digits(civil.second() as u32);
     let buffer = [
         y0, y1, y2, y3, b'-', mo0, mo1, b'-', d0, d1, b'T', h0, h1, b':', mi0, mi1, b':', s0, s1,
         b'Z',

@@ -82,7 +82,7 @@ impl ExecSession {
                 "command": command,
             })),
             schedule: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         });
 
         Ok(0)

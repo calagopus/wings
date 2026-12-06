@@ -707,9 +707,10 @@ impl BackupExt for WingsBackup {
                 Ok(Arc::new(VirtualZipArchive::new(
                     server.clone(),
                     archive,
-                    metadata
-                        .created()
-                        .map_or_else(|_| Default::default(), |dt| dt.into()),
+                    metadata.created().map_or_else(
+                        |_| Default::default(),
+                        |dt| jiff::Timestamp::try_from(dt).unwrap_or_default(),
+                    ),
                 )))
             }
             WingsBackupFile::Archive(ArchiveFormat::SevenZip) => {
@@ -730,9 +731,10 @@ impl BackupExt for WingsBackup {
                 Ok(Arc::new(VirtualSevenZipArchive::new(
                     server.clone(),
                     Arc::new(archive),
-                    metadata
-                        .created()
-                        .map_or_else(|_| Default::default(), |dt| dt.into()),
+                    metadata.created().map_or_else(
+                        |_| Default::default(),
+                        |dt| jiff::Timestamp::try_from(dt).unwrap_or_default(),
+                    ),
                     reader,
                 )))
             }

@@ -609,7 +609,7 @@ impl russh_sftp::server::Handler for SftpSession {
                     "files": [self.server.filesystem.relative_path(&path)],
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
         }
 
@@ -670,7 +670,7 @@ impl russh_sftp::server::Handler for SftpSession {
                     "files": [self.server.filesystem.relative_path(&path)],
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
         }
 
@@ -749,7 +749,7 @@ impl russh_sftp::server::Handler for SftpSession {
                 "files": [self.server.filesystem.relative_path(&path)],
             })),
             schedule: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         });
 
         Ok(Status {
@@ -831,7 +831,7 @@ impl russh_sftp::server::Handler for SftpSession {
                 ],
             })),
             schedule: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         };
 
         if self
@@ -1226,7 +1226,7 @@ impl russh_sftp::server::Handler for SftpSession {
                 "files": [self.server.filesystem.relative_path(&linkpath)],
             })),
             schedule: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         });
 
         Ok(Status {
@@ -1441,7 +1441,7 @@ impl russh_sftp::server::Handler for SftpSession {
                     "files": [self.server.filesystem.relative_path(&path)],
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
         }
 

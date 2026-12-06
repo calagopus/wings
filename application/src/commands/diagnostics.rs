@@ -169,12 +169,15 @@ impl crate::commands::CliCommand<DiagnosticsArgs> for DiagnosticsCommand {
                 write_line(
                     &mut output,
                     "server time",
-                    &format!("{}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")),
+                    &format!(
+                        "{}",
+                        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S")
+                    ),
                 )?;
                 write_line(
                     &mut output,
                     "timezone",
-                    &format!("{}", chrono::Local::now().offset()),
+                    &jiff::ZonedDateTime::now().strftime("%:z").to_string(),
                 )?;
                 write_line(&mut output, "debug mode", &format!("{}", config.debug))?;
 

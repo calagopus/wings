@@ -103,7 +103,7 @@ mod post {
                 crate::server::filesystem::operations::FilesystemOperation::CopyMany {
                     path: PathBuf::from(&data.root),
                     files: files.clone(),
-                    start_time: chrono::Utc::now(),
+                    start_time: jiff::Timestamp::now(),
                     bytes_processed: bytes_processed.clone(),
                     bytes_total: bytes_total.clone(),
                     files_processed: files_processed.clone(),

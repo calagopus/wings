@@ -11,15 +11,16 @@ pub struct RevisionInfo {
     pub stored_size: u64,
     pub user: Option<uuid::Uuid>,
     pub is_snapshot: bool,
-    pub created: chrono::DateTime<chrono::Utc>,
+    pub created: jiff::Timestamp,
 }
 
 impl From<storage::RevisionRow> for RevisionInfo {
     fn from(r: storage::RevisionRow) -> Self {
         Self {
             id: r.id,
-            created: chrono::DateTime::from_timestamp_millis(r.created_ms)
-                .unwrap_or_else(chrono::Utc::now),
+            created: jiff::Timestamp::from_millisecond(r.created_ms)
+                .ok()
+                .unwrap_or_else(jiff::Timestamp::now),
             size: r.size,
             stored_size: r.stored_size,
             user: r.user,

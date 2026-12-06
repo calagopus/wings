@@ -123,7 +123,7 @@ mod post {
                     path: PathBuf::from(&data.root),
                     files: data.files.iter().map(PathBuf::from).collect(),
                     destination_path: PathBuf::from(&data.root).join(archive_name),
-                    start_time: chrono::Utc::now(),
+                    start_time: jiff::Timestamp::now(),
                     bytes_processed: progress.clone(),
                     bytes_total: total.clone(),
                     files_processed: files_processed.clone(),

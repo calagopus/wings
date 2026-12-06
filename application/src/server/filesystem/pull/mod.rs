@@ -315,7 +315,7 @@ impl Download {
             .add_operation(
                 super::operations::FilesystemOperation::Pull {
                     destination_path: self.destination.clone(),
-                    start_time: chrono::Utc::now(),
+                    start_time: jiff::Timestamp::now(),
                     bytes_processed: self.progress.clone(),
                     bytes_total: Arc::new(AtomicU64::new(self.total)),
                 },

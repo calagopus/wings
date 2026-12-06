@@ -20,10 +20,23 @@ fn dos_time_to_unix(dos_time: u32) -> Option<u64> {
     let month = (dos_time >> 21) & 0x0F;
     let year = ((dos_time >> 25) & 0x7F) + 1980;
 
-    let date = chrono::NaiveDate::from_ymd_opt(year as i32, month, day)?;
-    let time = chrono::NaiveTime::from_hms_opt(hours, minutes, seconds)?;
+    let datetime = jiff::civil::DateTime::new(
+        year as i16,
+        month as i8,
+        day as i8,
+        hours as i8,
+        minutes as i8,
+        seconds as i8,
+        0,
+    )
+    .ok()?;
 
-    Some(chrono::NaiveDateTime::new(date, time).and_utc().timestamp() as u64)
+    Some(
+        jiff::tz::Offset::UTC
+            .to_timestamp(datetime)
+            .ok()?
+            .as_second() as u64,
+    )
 }
 
 pub async fn extract_rar(

@@ -1,4 +1,3 @@
-use chrono::Datelike;
 use clap::Args;
 
 #[derive(Args)]
@@ -34,7 +33,7 @@ impl crate::commands::CliCommand<VersionArgs> for VersionCommand {
                 }
                 println!(
                     "copyright © 2025 - {} Calagopus, 0x7d8 & Contributors",
-                    chrono::Local::now().year()
+                    jiff::ZonedDateTime::now().year()
                 );
 
                 Ok(0)

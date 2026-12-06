@@ -640,7 +640,7 @@ impl ScheduleAction {
                             ip: None,
                             metadata: None,
                             schedule: Some(execution_context.schedule_uuid),
-                            timestamp: chrono::Utc::now(),
+                            timestamp: jiff::Timestamp::now(),
                         });
                     }
                     Err(
@@ -678,7 +678,7 @@ impl ScheduleAction {
                             "command": command,
                         })),
                         schedule: Some(execution_context.schedule_uuid),
-                        timestamp: chrono::Utc::now(),
+                        timestamp: jiff::Timestamp::now(),
                     });
                 }
             }
@@ -1183,7 +1183,7 @@ impl ScheduleAction {
                         "name": name,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
             ScheduleAction::WriteFile {
@@ -1283,7 +1283,7 @@ impl ScheduleAction {
                         "file": file_path,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
             ScheduleAction::CopyFile {
@@ -1377,7 +1377,7 @@ impl ScheduleAction {
                         crate::server::filesystem::operations::FilesystemOperation::Copy {
                             path: path.clone(),
                             destination_path: file_name,
-                            start_time: chrono::Utc::now(),
+                            start_time: jiff::Timestamp::now(),
                             bytes_processed: bytes_processed.clone(),
                             bytes_total: bytes_total.clone(),
                             files_processed: files_processed.clone(),
@@ -1437,7 +1437,7 @@ impl ScheduleAction {
                         "name": destination,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
             ScheduleAction::DeleteFiles {
@@ -1519,7 +1519,7 @@ impl ScheduleAction {
                         "files": files,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
             ScheduleAction::RenameFiles { root, files, .. } => {
@@ -1609,7 +1609,7 @@ impl ScheduleAction {
                         "files": files,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
             ScheduleAction::CompressFiles {
@@ -1678,7 +1678,7 @@ impl ScheduleAction {
                             path: PathBuf::from(&raw_root),
                             files: files.iter().map(PathBuf::from).collect(),
                             destination_path: PathBuf::from(&raw_root).join(file_name),
-                            start_time: chrono::Utc::now(),
+                            start_time: jiff::Timestamp::now(),
                             bytes_processed: bytes_processed.clone(),
                             bytes_total: bytes_total.clone(),
                             files_processed: files_processed.clone(),
@@ -1743,7 +1743,7 @@ impl ScheduleAction {
                         "files": files,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
 
                 if *foreground {
@@ -1820,7 +1820,7 @@ impl ScheduleAction {
                         crate::server::filesystem::operations::FilesystemOperation::Decompress {
                             path: source.clone(),
                             destination_path: root.clone(),
-                            start_time: chrono::Utc::now(),
+                            start_time: jiff::Timestamp::now(),
                             bytes_processed: bytes_processed.clone(),
                             bytes_total: bytes_total.clone(),
                             files_processed: files_processed.clone(),
@@ -1852,7 +1852,7 @@ impl ScheduleAction {
                         "file": file,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
 
                 if *foreground {
@@ -1918,7 +1918,7 @@ impl ScheduleAction {
                         "file": file,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
             ScheduleAction::PullFile {
@@ -2010,7 +2010,7 @@ impl ScheduleAction {
                         "url": url,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
 
                 if *foreground {
@@ -2169,7 +2169,7 @@ impl ScheduleAction {
                         "status": outcome.status,
                     })),
                     schedule: Some(execution_context.schedule_uuid),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
 
                 if let Some(output_into) = output_status_into {

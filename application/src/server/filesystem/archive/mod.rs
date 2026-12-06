@@ -1,5 +1,4 @@
 use crate::{io::compression::CompressionType, server::filesystem::cap::FileType};
-use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -20,7 +19,7 @@ pub const ZIP_SYMLINK_MAX_BYTES: u64 = 2048;
 pub fn generated_archive_name(extension: &str) -> compact_str::CompactString {
     compact_str::format_compact!(
         "archive-{}.{}",
-        chrono::Local::now().format("%Y-%m-%dT%H%M%S%z"),
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H%M%S%z"),
         extension
     )
 }
@@ -272,8 +271,8 @@ impl StreamableArchiveFormat {
 }
 
 /// The zip (DOS) timestamp for `time`, or `None` when it falls outside 1980..=2107.
-pub fn zip_datetime(time: impl Into<chrono::DateTime<chrono::Utc>>) -> Option<zip::DateTime> {
-    let time = time.into();
+pub fn zip_datetime(time: impl TryInto<jiff::Timestamp>) -> Option<zip::DateTime> {
+    let time = jiff::tz::Offset::UTC.to_datetime(time.try_into().ok()?);
 
     zip::DateTime::from_date_and_time(
         u16::try_from(time.year()).ok()?,
@@ -308,23 +307,19 @@ pub fn zip_entry_get_modified_time(
     if let Some(time) = entry.last_modified()
         && time.is_valid()
     {
-        let chrono_date = chrono::NaiveDate::from_ymd_opt(
-            time.year() as i32,
-            time.month() as u32,
-            time.day() as u32,
-        )?;
-        let chrono_time = chrono::NaiveTime::from_hms_opt(
-            time.hour() as u32,
-            time.minute() as u32,
-            time.second() as u32,
-        )?;
+        let datetime = jiff::civil::DateTime::new(
+            time.year() as i16,
+            time.month() as i8,
+            time.day() as i8,
+            time.hour() as i8,
+            time.minute() as i8,
+            time.second() as i8,
+            0,
+        )
+        .ok()?;
 
-        return Some(
-            std::time::SystemTime::UNIX_EPOCH
-                + std::time::Duration::from_secs(
-                    chrono_date.and_time(chrono_time).and_utc().timestamp() as u64,
-                ),
-        );
+        return std::time::SystemTime::try_from(jiff::tz::Offset::UTC.to_timestamp(datetime).ok()?)
+            .ok();
     }
 
     None
@@ -802,12 +797,12 @@ mod tests {
 
     // zip_datetime
 
-    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> chrono::DateTime<chrono::Utc> {
-        chrono::NaiveDate::from_ymd_opt(y, mo, d)
+    fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> jiff::Timestamp {
+        jiff::civil::date(y, mo, d)
+            .at(h, mi, s, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap()
-            .and_hms_opt(h, mi, s)
-            .unwrap()
-            .and_utc()
+            .timestamp()
     }
 
     #[test]
@@ -844,8 +839,6 @@ mod tests {
         assert!(zip_datetime(utc(1979, 12, 31, 23, 59, 59)).is_none());
         assert!(zip_datetime(utc(2108, 1, 1, 0, 0, 0)).is_none());
         assert!(zip_datetime(std::time::SystemTime::UNIX_EPOCH).is_none());
-        // 67536 as u16 == 2000
-        assert!(zip_datetime(utc(67536, 1, 1, 0, 0, 0)).is_none());
         assert!(zip_datetime(utc(-1, 1, 1, 0, 0, 0)).is_none());
     }
 

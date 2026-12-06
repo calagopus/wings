@@ -164,7 +164,7 @@ impl DiffManager {
                 return Ok(0);
             };
 
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now_ms = jiff::Timestamp::now().as_millisecond();
             let file_id = storage.upsert_file(&path)?;
 
             let latest = storage.latest_revision(file_id)?;

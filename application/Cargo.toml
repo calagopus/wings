@@ -9,7 +9,7 @@ tempfile = "3.27.0"
 unrar = { package = "unrar-ng", git = "https://github.com/0x7d8/unrar.rs.git" }
 pbs-client = { path = "../pbs-client" }
 tracing = { version = "0.1.41", features = ["max_level_debug"] }
-tracing-subscriber = { version = "0.3.19", features = ["chrono"] }
+tracing-subscriber = "0.3.19"
 tracing-appender = "0.2.3"
 anyhow = "1.0.98"
 axum = { version = "0.8.1", features = ["http2", "ws", "multipart"] }
@@ -19,12 +19,11 @@ tower-http = { version = "0.7.0", features = ["catch-panic"] }
 bollard = "0.22.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
-utoipa = { version = "5.4.0", features = ["axum_extras", "preserve_order", "chrono", "indexmap", "uuid"] }
+utoipa = { version = "5.4.0", features = ["axum_extras", "preserve_order", "jiff_0_2", "indexmap", "uuid"] }
 utoipa-axum = "0.2.0"
 reqwest = { workspace = true }
 url = { workspace = true }
 tokio = { workspace = true }
-chrono = { version = "0.4.40", features = ["serde"] }
 colored = "3.0.0"
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 nestify = "0.3.3"
@@ -40,7 +39,7 @@ sevenz-rust2 = { version = "0.27.0", features = ["deflate", "compress", "brotli"
 flate2 = { version = "1.1.1", default-features = false, features = ["zlib-ng"] }
 sha2 = { workspace = true }
 hmac = "0.13.0"
-ddup-bak = "0.13.0"
+ddup-bak = { version = "0.13.0", default-features = false, features = ["brotli"] }
 infer = "0.22.0"
 rustls = { workspace = true }
 bytes = { workspace = true }

@@ -155,7 +155,7 @@ mod post {
                     files: root_files.iter().map(|file| PathBuf::from(&file.from)).collect(),
                     destination_server: server.uuid,
                     destination_path: PathBuf::from(&payload.destination_path),
-                    start_time: chrono::Utc::now(),
+                    start_time: jiff::Timestamp::now(),
                     bytes_processed: progress.clone(),
                     bytes_total: total.clone(),
                     files_processed: files_processed.clone(),

@@ -53,7 +53,7 @@ pub struct PbsBackupConfiguration {
     pub server_uuid: Option<uuid::Uuid>,
     #[serde(default)]
     pub kind: crate::models::ServerBackupKind,
-    pub backup_created: chrono::DateTime<chrono::Utc>,
+    pub backup_created: jiff::Timestamp,
 }
 
 impl PbsBackupConfiguration {

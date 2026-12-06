@@ -674,7 +674,7 @@ impl Storage {
         let index = format!("MIN(?5 - 1, MAX(0, (b * {step_i} - ?3) * ?5 / (?4 - ?3)))");
         let p = params![id, b0, start, end, points as i64, b1];
 
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let span = (end - start) as i128;
         let index_of =
             |t: i64| (((t - start) as i128 * points as i128 / span) as usize).min(points - 1);

@@ -13,8 +13,8 @@ mod get {
 
     #[derive(ToSchema, Deserialize)]
     pub struct Params {
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
+        start: jiff::Timestamp,
+        end: jiff::Timestamp,
         points: usize,
     }
 
@@ -30,12 +30,12 @@ mod get {
             example = "123e4567-e89b-12d3-a456-426614174000",
         ),
         (
-            "start" = chrono::DateTime<chrono::Utc>, Query,
+            "start" = jiff::Timestamp, Query,
             description = "Start of the range, inclusive",
             example = "2024-01-01T00:00:00Z",
         ),
         (
-            "end" = chrono::DateTime<chrono::Utc>, Query,
+            "end" = jiff::Timestamp, Query,
             description = "End of the range, exclusive",
             example = "2026-01-01T00:00:00Z",
         ),
@@ -56,7 +56,7 @@ mod get {
                 .ok();
         }
 
-        let (start, end) = (data.start.timestamp(), data.end.timestamp());
+        let (start, end) = (data.start.as_second(), data.end.as_second());
         if end <= start {
             return ApiResponse::error("end must be after start")
                 .with_status(StatusCode::BAD_REQUEST)

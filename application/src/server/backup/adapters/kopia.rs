@@ -1000,7 +1000,7 @@ impl BackupExt for KopiaBackup {
                                 .unix_permissions(mode)
                                 .large_file(size >= u32::MAX as u64);
                         if let Ok(mtime) = header.mtime()
-                            && let Some(mtime) = chrono::DateTime::from_timestamp(mtime as i64, 0)
+                            && let Some(mtime) = jiff::Timestamp::new(mtime as i64, 0).ok()
                             && let Some(mtime) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {
@@ -1201,7 +1201,7 @@ struct KopiaEntry {
     file_type: FileType,
     mode: u32,
     size: u64,
-    mtime: chrono::DateTime<chrono::Utc>,
+    mtime: jiff::Timestamp,
     oid: String,
 }
 
@@ -1226,7 +1226,7 @@ struct RawDirEntry {
     #[serde(default)]
     size: u64,
     #[serde(default)]
-    mtime: Option<chrono::DateTime<chrono::Utc>>,
+    mtime: Option<jiff::Timestamp>,
     #[serde(default)]
     obj: String,
     #[serde(default)]
@@ -1241,7 +1241,7 @@ struct RawDirSummary {
 
 fn parse_dir(bytes: &[u8]) -> Result<ParsedDir, anyhow::Error> {
     let raw: RawDirManifest = serde_json::from_slice(bytes)?;
-    let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap_or_default();
+    let epoch = jiff::Timestamp::new(0, 0).ok().unwrap_or_default();
 
     let mut entries: Vec<(CompactString, KopiaEntry)> = raw
         .entries
@@ -1457,7 +1457,7 @@ impl VirtualKopiaBackup {
             file_type: FileType::Dir,
             mode: 0o755,
             size: self.root_size,
-            mtime: chrono::DateTime::from_timestamp(0, 0).unwrap_or_default(),
+            mtime: jiff::Timestamp::new(0, 0).ok().unwrap_or_default(),
             oid: self.root_oid.to_string(),
         }
     }
@@ -1485,7 +1485,7 @@ impl VirtualKopiaBackup {
             } else {
                 entry.size
             },
-            modified: Some(entry.mtime.into()),
+            modified: std::time::SystemTime::try_from(entry.mtime).ok(),
             created: None,
         }
     }
@@ -1496,7 +1496,7 @@ impl VirtualKopiaBackup {
             .unwrap_or_default()
             .to_string_lossy()
             .into();
-        let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap_or_default();
+        let epoch = jiff::Timestamp::new(0, 0).ok().unwrap_or_default();
 
         match entry.file_type {
             FileType::Dir => {
@@ -2089,7 +2089,7 @@ impl VirtualReadableFilesystem for VirtualKopiaBackup {
                                 .large_file(size >= u32::MAX as u64);
 
                         if let Ok(mtime) = header.mtime()
-                            && let Some(mtime) = chrono::DateTime::from_timestamp(mtime as i64, 0)
+                            && let Some(mtime) = jiff::Timestamp::new(mtime as i64, 0).ok()
                             && let Some(mtime) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {

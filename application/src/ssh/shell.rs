@@ -249,7 +249,7 @@ impl ShellSession {
                                                 "command": line,
                                             })),
                                             schedule: None,
-                                            timestamp: chrono::Utc::now(),
+                                            timestamp: jiff::Timestamp::now(),
                                         });
                                     }
                                 } else {

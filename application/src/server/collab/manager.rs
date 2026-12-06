@@ -1383,7 +1383,7 @@ impl CollabManager {
                 "revision_id": revision_id,
             })),
             schedule: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         });
 
         session

@@ -56,7 +56,7 @@ impl SshCliCommand for PowerCommand {
                     ip: Some(ctx.user_ip),
                     metadata: None,
                     schedule: None,
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
 
                 if wait {

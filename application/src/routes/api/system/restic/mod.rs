@@ -20,8 +20,8 @@ mod unlock;
 
 #[derive(ToSchema, Serialize, Clone)]
 pub struct ResticTaskResult {
-    started: chrono::DateTime<chrono::Utc>,
-    finished: chrono::DateTime<chrono::Utc>,
+    started: jiff::Timestamp,
+    finished: jiff::Timestamp,
     duration_ms: u128,
     successful: bool,
     data: serde_json::Value,
@@ -59,7 +59,7 @@ async fn execute_restic_command(
         RepositoryLock::Exclusive => (None, Some(repository_lock.write().await)),
     };
 
-    let started = chrono::Utc::now();
+    let started = jiff::Timestamp::now();
     let mut retried = false;
     let output = loop {
         let mut command = build_restic_command(config, configuration);
@@ -82,8 +82,8 @@ async fn execute_restic_command(
 
         break output;
     };
-    let finished = chrono::Utc::now();
-    let duration_ms = (finished - started).num_milliseconds().max(0) as u128;
+    let finished = jiff::Timestamp::now();
+    let duration_ms = (finished - started).as_millis().max(0) as u128;
 
     match output {
         Ok(output) => {

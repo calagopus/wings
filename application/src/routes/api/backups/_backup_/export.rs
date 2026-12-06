@@ -120,7 +120,7 @@ mod post {
                 crate::server::filesystem::operations::FilesystemOperation::ExportBackup {
                     backup: backup_id,
                     destination_path: data.path.clone(),
-                    start_time: chrono::Utc::now(),
+                    start_time: jiff::Timestamp::now(),
                     bytes_processed: progress.clone(),
                     bytes_total: total.clone(),
                 },

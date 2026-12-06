@@ -18,7 +18,7 @@ const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 
 #[derive(ToSchema, Serialize)]
 pub struct Crash {
     pub id: i64,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
     pub exit_code: i32,
     pub oom_killed: bool,
 
@@ -31,7 +31,9 @@ impl From<StoredCrash> for Crash {
     fn from(crash: StoredCrash) -> Self {
         Self {
             id: crash.at,
-            timestamp: chrono::DateTime::from_timestamp_millis(crash.at).unwrap_or_default(),
+            timestamp: jiff::Timestamp::from_millisecond(crash.at)
+                .ok()
+                .unwrap_or_default(),
             exit_code: crash.exit_code,
             oom_killed: crash.oom_killed,
             lines: crash.lines,
@@ -162,7 +164,7 @@ impl CrashHistory {
             )
         };
 
-        let at = chrono::Utc::now().timestamp_millis();
+        let at = jiff::Timestamp::now().as_millisecond();
         let mut tail = Tail::new(lines, record_size_cap);
 
         if lines != 0 {
@@ -265,7 +267,7 @@ impl CrashHistory {
                 .iter()
                 .map(|s| s.uuid)
                 .collect();
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = jiff::Timestamp::now().as_millisecond();
             let retention = self.retention();
 
             if let Err(err) = self
@@ -314,7 +316,7 @@ impl CrashHistory {
 
     pub async fn import(&self, server: uuid::Uuid) -> Result<(), anyhow::Error> {
         let path = self.import_path(server);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let retention = self.retention();
 
         let result = self

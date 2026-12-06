@@ -115,7 +115,7 @@ impl CmpSortExt for Entry {
 pub struct VirtualDdupBakArchive {
     pub server: crate::server::Server,
     pub archive: Arc<ddup_bak::archive::Archive>,
-    pub archive_created: chrono::DateTime<chrono::Utc>,
+    pub archive_created: jiff::Timestamp,
     pub repository: Option<Arc<ddup_bak::repository::Repository>>,
     pub sizes: Arc<crate::server::filesystem::usage::DiskUsage>,
     pub mime_cache: moka::sync::Cache<u64, MimeCacheValue>,
@@ -186,7 +186,7 @@ impl VirtualDdupBakArchive {
     pub fn new(
         server: crate::server::Server,
         archive: Arc<ddup_bak::archive::Archive>,
-        archive_created: chrono::DateTime<chrono::Utc>,
+        archive_created: jiff::Timestamp,
         repository: Option<Arc<ddup_bak::repository::Repository>>,
     ) -> Self {
         let mut sizes = crate::server::filesystem::usage::DiskUsage::default();
@@ -221,15 +221,16 @@ impl VirtualDdupBakArchive {
         Ok(Self::new(
             server,
             Arc::new(archive),
-            metadata
-                .created()
-                .map_or_else(|_| Default::default(), |dt| dt.into_std().into()),
+            metadata.created().map_or_else(
+                |_| Default::default(),
+                |dt| jiff::Timestamp::try_from(dt.into_std()).unwrap_or_default(),
+            ),
             None,
         ))
     }
 
     fn ddup_bak_entry_to_directory_entry(
-        archive_created: &chrono::DateTime<chrono::Utc>,
+        archive_created: &jiff::Timestamp,
         path: &Path,
         entry: &ddup_bak::archive::entries::Entry,
         repository: &Option<Arc<ddup_bak::repository::Repository>>,
@@ -290,7 +291,7 @@ impl VirtualDdupBakArchive {
             symlink: entry.is_symlink(),
             r#virtual: true,
             mime: detected_mime.mime,
-            modified: chrono::DateTime::from_timestamp(
+            modified: jiff::Timestamp::new(
                 entry
                     .mtime()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -298,6 +299,7 @@ impl VirtualDdupBakArchive {
                     .as_secs() as i64,
                 0,
             )
+            .ok()
             .unwrap_or_default(),
             created: *archive_created,
         }
@@ -537,7 +539,7 @@ impl VirtualDdupBakArchive {
                     .unix_permissions(entry.mode().bits())
                     .large_file(size >= u32::MAX as u64);
             {
-                let mtime: chrono::DateTime<chrono::Utc> = chrono::DateTime::from(entry.mtime());
+                let mtime = entry.mtime();
 
                 if let Some(mtime) = crate::server::filesystem::archive::zip_datetime(mtime) {
                     options = options.last_modified_time(mtime);

@@ -23,7 +23,7 @@ mod post {
         current_version: &'a str,
         latest_version: Option<String>,
         update_available: bool,
-        checked_at: chrono::DateTime<chrono::Utc>,
+        checked_at: jiff::Timestamp,
     }
 
     #[utoipa::path(post, path = "/", responses(

@@ -168,7 +168,7 @@ mod github {
 #[derive(Clone)]
 pub struct Check {
     pub latest: Option<semver::Version>,
-    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub checked_at: jiff::Timestamp,
 }
 
 type CheckCache = HashMap<Option<[u8; 32]>, (Instant, Result<Check, String>)>;
@@ -201,7 +201,7 @@ pub async fn check(
         .await
         .map(|release| Check {
             latest: release.map(|release| release.version),
-            checked_at: chrono::Utc::now(),
+            checked_at: jiff::Timestamp::now(),
         })
         .map_err(|err| format!("{err:#}"));
     checks.insert(key, (Instant::now(), result.clone()));

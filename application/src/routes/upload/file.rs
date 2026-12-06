@@ -384,7 +384,7 @@ mod post {
                     "directory": server.filesystem.relative_path(&directory),
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
         }
 
@@ -722,7 +722,7 @@ mod patch {
                     "directory": server.filesystem.relative_path(parent),
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
         }
 

@@ -196,7 +196,7 @@ pub enum FetchVerdict {
 
 #[inline]
 pub fn now_millis() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 /// The permissions wings holds for users of one server. These are always the full grants of
@@ -1017,7 +1017,7 @@ mod tests {
         tokio_test::block_on(async {
             let permissions = UserPermissionsMap::default();
             let user = uuid::Uuid::new_v4();
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1043,7 +1043,7 @@ mod tests {
                 Some(ignored),
             );
 
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1071,7 +1071,7 @@ mod tests {
             let user = uuid::Uuid::new_v4();
             permissions.set_pushed_permissions(user, Permissions::default(), Some(&[] as &[&str]));
 
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1097,7 +1097,7 @@ mod tests {
                 None::<&[&str]>,
             );
 
-            let iat = chrono::Utc::now().timestamp() + 2;
+            let iat = jiff::Timestamp::now().as_second() + 2;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1152,7 +1152,7 @@ mod tests {
                 now_millis(),
             );
 
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1215,7 +1215,7 @@ mod tests {
                 now_millis(),
             );
 
-            let iat = chrono::Utc::now().timestamp() + 2;
+            let iat = jiff::Timestamp::now().as_second() + 2;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1246,7 +1246,7 @@ mod tests {
                 None::<&[&str]>,
             );
 
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1273,7 +1273,7 @@ mod tests {
             );
             permissions.set_pushed_permissions(user, Permissions::default(), Some(&[] as &[&str]));
 
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             assert_eq!(
                 permissions.set_token_permissions(
                     user,
@@ -1366,7 +1366,7 @@ mod tests {
         tokio_test::block_on(async {
             let permissions = UserPermissionsMap::default();
             let user = uuid::Uuid::new_v4();
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             permissions.set_token_permissions(user, Some(iat - 10), read(), None::<&[&str]>);
             // mid-second, so the token from that same second predates it
             permissions.invalidate(user, iat * 1000 + 500);
@@ -1425,7 +1425,7 @@ mod tests {
         tokio_test::block_on(async {
             let permissions = UserPermissionsMap::default();
             let user = uuid::Uuid::new_v4();
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             permissions.set_token_permissions(user, Some(iat), delete(), None::<&[&str]>);
 
             assert_eq!(
@@ -1528,7 +1528,7 @@ mod tests {
         tokio_test::block_on(async {
             let permissions = UserPermissionsMap::default();
             let user = uuid::Uuid::new_v4();
-            let iat = chrono::Utc::now().timestamp() - 100;
+            let iat = jiff::Timestamp::now().as_second() - 100;
             permissions.revoke(user, iat * 1000);
 
             assert_eq!(

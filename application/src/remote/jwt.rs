@@ -58,7 +58,7 @@ impl BasePayload {
         client: &JwtClient,
         scope: Option<&str>,
     ) -> Result<(), JwtValidateError> {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
 
         if let Some(exp) = self.expiration_time {
             if exp < now {
@@ -75,7 +75,7 @@ impl BasePayload {
         }
 
         if let Some(iat) = self.issued_at {
-            if iat - 5 > now || iat < client.boot_time.timestamp() {
+            if iat - 5 > now || iat < client.boot_time.as_second() {
                 return Err(JwtValidateError::InvalidIssuedAt);
             }
         } else {
@@ -84,7 +84,7 @@ impl BasePayload {
 
         if let Some(expired_until) = client.denied_jtokens.read().get(&self.jwt_id)
             && let Some(issued) = self.issued_at
-            && issued <= expired_until.timestamp()
+            && issued <= expired_until.as_second()
         {
             return Err(JwtValidateError::Denied);
         }
@@ -109,13 +109,8 @@ impl BasePayload {
     }
 }
 
-type CountingMap = HashMap<
-    compact_str::CompactString,
-    (
-        std::sync::atomic::AtomicUsize,
-        chrono::DateTime<chrono::Utc>,
-    ),
->;
+type CountingMap =
+    HashMap<compact_str::CompactString, (std::sync::atomic::AtomicUsize, jiff::Timestamp)>;
 
 /// Panel times, in unix milliseconds, at or before which tokens are revoked.
 struct Revocations {
@@ -167,11 +162,10 @@ impl Revocations {
 pub struct JwtClient {
     pub decoding_key: DecodingKey,
     pub validation: Validation,
-    pub boot_time: chrono::DateTime<chrono::Utc>,
+    pub boot_time: jiff::Timestamp,
     pub max_jwt_uses: usize,
 
-    pub denied_jtokens:
-        Arc<RwLock<HashMap<compact_str::CompactString, chrono::DateTime<chrono::Utc>>>>,
+    pub denied_jtokens: Arc<RwLock<HashMap<compact_str::CompactString, jiff::Timestamp>>>,
     pub seen_jtoken_ids: Arc<RwLock<CountingMap>>,
 
     revocations: Arc<RwLock<Revocations>>,
@@ -195,18 +189,19 @@ impl JwtClient {
 
                     let mut denied = denied_jtokens.write();
                     denied.retain(|_, &mut expiration| {
-                        expiration > chrono::Utc::now() - chrono::Duration::hours(1)
+                        expiration > jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)
                     });
                     drop(denied);
 
                     let mut seen = seen_jtoken_ids.write();
                     seen.retain(|_, (_, expiration)| {
-                        *expiration > chrono::Utc::now() - chrono::Duration::hours(1)
+                        *expiration > jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)
                     });
                     drop(seen);
 
                     revocations.write().prune(
-                        (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp_millis(),
+                        (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1))
+                            .as_millisecond(),
                     );
                 }
             }
@@ -220,7 +215,7 @@ impl JwtClient {
         Ok(Self {
             decoding_key: DecodingKey::from_secret(config.token.as_bytes())?,
             validation,
-            boot_time: chrono::Utc::now(),
+            boot_time: jiff::Timestamp::now(),
             max_jwt_uses: config.api.max_jwt_uses,
 
             denied_jtokens,
@@ -263,7 +258,10 @@ impl JwtClient {
         match self.seen_jtoken_ids.write().entry(id.to_compact_string()) {
             std::collections::hash_map::Entry::Occupied(entry) => claim_use(&entry.get().0),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((std::sync::atomic::AtomicUsize::new(1), chrono::Utc::now()));
+                entry.insert((
+                    std::sync::atomic::AtomicUsize::new(1),
+                    jiff::Timestamp::now(),
+                ));
                 true
             }
         }
@@ -271,7 +269,7 @@ impl JwtClient {
 
     pub fn deny(&self, id: impl Into<compact_str::CompactString>) {
         let mut denied = self.denied_jtokens.write();
-        denied.insert(id.into(), chrono::Utc::now());
+        denied.insert(id.into(), jiff::Timestamp::now());
     }
 
     /// Revokes the tokens issued to `subjects` (users) or through `credentials` (API keys) at
@@ -422,7 +420,7 @@ mod tests {
     fn validate_denies_revoked_subject_at_or_before_revocation() {
         tokio_test::block_on(async {
             let client = client_with_max_uses(0);
-            let iat = chrono::Utc::now().timestamp();
+            let iat = jiff::Timestamp::now().as_second();
             let user = uuid::Uuid::new_v4();
             let token = payload(Some(&user.to_string()), None, iat);
             assert!(token.validate(&client, None).is_ok());
@@ -442,7 +440,7 @@ mod tests {
     fn validate_denies_revoked_credential_at_or_before_revocation() {
         tokio_test::block_on(async {
             let client = client_with_max_uses(0);
-            let iat = chrono::Utc::now().timestamp();
+            let iat = jiff::Timestamp::now().as_second();
             let user = uuid::Uuid::new_v4().to_string();
             let key = uuid::Uuid::new_v4();
             client.revoke(&HashSet::new(), &HashSet::from([key]), iat * 1000);
@@ -469,7 +467,7 @@ mod tests {
     fn validate_accepts_token_issued_after_revocation() {
         tokio_test::block_on(async {
             let client = client_with_max_uses(0);
-            let iat = chrono::Utc::now().timestamp();
+            let iat = jiff::Timestamp::now().as_second();
             let user = uuid::Uuid::new_v4();
             let key = uuid::Uuid::new_v4();
             client.revoke(
@@ -490,7 +488,7 @@ mod tests {
     fn validate_ignores_revocation_for_non_uuid_subject() {
         tokio_test::block_on(async {
             let client = client_with_max_uses(0);
-            let iat = chrono::Utc::now().timestamp();
+            let iat = jiff::Timestamp::now().as_second();
             client.revoke(
                 &HashSet::from([uuid::Uuid::nil()]),
                 &HashSet::new(),
@@ -509,7 +507,7 @@ mod tests {
     fn validate_older_revocation_does_not_reopen_window() {
         tokio_test::block_on(async {
             let client = client_with_max_uses(0);
-            let iat = chrono::Utc::now().timestamp();
+            let iat = jiff::Timestamp::now().as_second();
             let user = uuid::Uuid::new_v4();
             let key = uuid::Uuid::new_v4();
             client.revoke(&HashSet::from([user]), &HashSet::from([key]), iat * 1000);
@@ -533,7 +531,7 @@ mod tests {
     #[test]
     fn validate_denies_revoked_token_after_prune() {
         tokio_test::block_on(async {
-            let iat = chrono::Utc::now().timestamp();
+            let iat = jiff::Timestamp::now().as_second();
             let user = uuid::Uuid::new_v4();
             let key = uuid::Uuid::new_v4();
 
@@ -559,7 +557,7 @@ mod tests {
     fn validate_accepts_token_issued_after_pruned_revocation() {
         tokio_test::block_on(async {
             let client = client_with_max_uses(0);
-            let iat = chrono::Utc::now().timestamp();
+            let iat = jiff::Timestamp::now().as_second();
             let user = uuid::Uuid::new_v4();
             let key = uuid::Uuid::new_v4();
             client.revoke(

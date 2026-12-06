@@ -722,7 +722,7 @@ impl Server {
                                         "crash": crash,
                                     })),
                                     schedule: None,
-                                    timestamp: chrono::Utc::now(),
+                                    timestamp: jiff::Timestamp::now(),
                                 });
 
                                 server.schedules.execute_crash_trigger().await;
@@ -1035,7 +1035,7 @@ impl Server {
 
         if locked && !was_locked {
             self.last_locked
-                .send_replace(chrono::Utc::now().timestamp());
+                .send_replace(jiff::Timestamp::now().as_second());
             self.filesystem.operations.abort_all().await;
         }
 
@@ -1867,7 +1867,7 @@ mod tests {
         FilesystemOperation::Copy {
             path: "a".into(),
             destination_path: "b".into(),
-            start_time: chrono::Utc::now(),
+            start_time: jiff::Timestamp::now(),
             bytes_processed: Arc::default(),
             bytes_total: Arc::default(),
             files_processed: Arc::default(),
@@ -1924,14 +1924,14 @@ mod tests {
                 .await
                 .expect("operation should start");
 
-            let before = chrono::Utc::now().timestamp();
+            let before = jiff::Timestamp::now().as_second();
             server.set_installing(true).await;
 
             assert!(resolves(signal).await);
             assert!(matches!(handle.await, Ok(None)));
             assert!(server.filesystem.operations.operations().await.is_empty());
             assert!(server.last_locked_at() >= before);
-            assert!(server.last_locked_at() <= chrono::Utc::now().timestamp());
+            assert!(server.last_locked_at() <= jiff::Timestamp::now().as_second());
         });
     }
 

@@ -175,16 +175,22 @@ mod get {
         headers.insert("Content-Type", "application/octet-stream".parse()?);
 
         if let Some(modified) = modified {
-            let modified = chrono::DateTime::from_timestamp(
+            let modified = jiff::Timestamp::new(
                 modified
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs() as i64,
                 0,
             )
+            .ok()
             .unwrap_or_default();
 
-            headers.insert("Last-Modified", modified.to_rfc2822().parse()?);
+            headers.insert(
+                "Last-Modified",
+                jiff::fmt::rfc2822::DateTimePrinter::new()
+                    .timestamp_to_rfc9110_string(&modified)?
+                    .parse()?,
+            );
         }
 
         let response = response.with_headers(headers);

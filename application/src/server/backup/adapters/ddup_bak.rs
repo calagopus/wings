@@ -287,7 +287,7 @@ impl DdupBakBackup {
                     .unix_permissions(entry.mode().bits())
                     .large_file(size >= u32::MAX as u64);
             {
-                let mtime: chrono::DateTime<chrono::Utc> = chrono::DateTime::from(entry.mtime());
+                let mtime = entry.mtime();
 
                 options = options.last_modified_time(
                     crate::server::filesystem::archive::zip_datetime(mtime).unwrap_or_default(),
@@ -1039,9 +1039,10 @@ impl BackupExt for DdupBakBackup {
         Ok(Arc::new(VirtualDdupBakArchive::new(
             server.clone(),
             self.archive.clone(),
-            metadata
-                .created()
-                .map_or_else(|_| Default::default(), |dt| dt.into()),
+            metadata.created().map_or_else(
+                |_| Default::default(),
+                |dt| jiff::Timestamp::try_from(dt).unwrap_or_default(),
+            ),
             Some(get_repository(&server.app_state.config).await?),
         )))
     }

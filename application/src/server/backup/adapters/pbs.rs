@@ -113,7 +113,7 @@ impl BackupFindExt for PbsBackup {
             }
         };
 
-        let backup_time = remote.backup_created.timestamp();
+        let backup_time = remote.backup_created.as_second();
         let group_id = remote.group_id();
 
         let config = build_config(remote);
@@ -187,7 +187,7 @@ impl BackupCreateExt for PbsBackup {
             .client
             .backup_pbs_configuration(uuid)
             .await?;
-        let backup_time = remote.backup_created.timestamp();
+        let backup_time = remote.backup_created.as_second();
         let group_id = remote.group_id().ok_or_else(|| {
             anyhow::anyhow!("panel did not return a backup group for pbs backup {uuid}")
         })?;
@@ -386,7 +386,7 @@ impl BackupStreamCreateExt for PbsBackup {
                 "panel did not return a backup group for pbs database backup {uuid}"
             ));
         };
-        let backup_time = remote.backup_created.timestamp();
+        let backup_time = remote.backup_created.as_second();
         let server_uuid = remote.server_uuid;
         let config = build_config(remote);
         config.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -582,7 +582,7 @@ impl BackupExt for PbsBackup {
                                 )
                                 .unix_permissions((stat.mode & 0o7777) as u32)
                                 .large_file(true);
-                        if let Some(mtime) = chrono::DateTime::from_timestamp(stat.mtime.secs, 0)
+                        if let Some(mtime) = jiff::Timestamp::new(stat.mtime.secs, 0).ok()
                             && let Some(mtime) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {
@@ -1029,7 +1029,9 @@ fn build_tree(entries: Vec<ArchiveEntry>) -> PbsTreeNode {
             .components()
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
-        let mtime = chrono::DateTime::from_timestamp(entry.mtime, 0).unwrap_or_default();
+        let mtime = jiff::Timestamp::new(entry.mtime, 0)
+            .ok()
+            .unwrap_or_default();
 
         let tree_entry = match entry.kind {
             ArchiveEntryKind::Directory => TreeEntry::Dir {
@@ -1059,7 +1061,7 @@ struct SubtreeEntry {
     archive_path: PathBuf,
     file_type: FileType,
     mode: u32,
-    mtime: chrono::DateTime<chrono::Utc>,
+    mtime: jiff::Timestamp,
     size: u64,
     symlink: Option<PathBuf>,
 }
@@ -1070,8 +1072,8 @@ struct PbsVirtualFilesystem {
     tree: Arc<PbsTreeNode>,
 }
 
-fn mtime_to_system_time(mtime: chrono::DateTime<chrono::Utc>) -> std::time::SystemTime {
-    mtime.into()
+fn mtime_to_system_time(mtime: jiff::Timestamp) -> std::time::SystemTime {
+    std::time::SystemTime::try_from(mtime).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
 fn resolve_range(
@@ -1524,8 +1526,7 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
                                 .unix_permissions(entry.mode)
                                 .large_file(entry.size >= u32::MAX as u64);
 
-                        if let Some(mtime) =
-                            chrono::DateTime::from_timestamp(entry.mtime.timestamp(), 0)
+                        if let Some(mtime) = jiff::Timestamp::new(entry.mtime.as_second(), 0).ok()
                             && let Some(dt) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {
@@ -1575,7 +1576,7 @@ impl VirtualReadableFilesystem for PbsVirtualFilesystem {
                     for entry in entries {
                         let mut header = tar::Header::new_gnu();
                         header.set_mode(entry.mode);
-                        header.set_mtime(entry.mtime.timestamp().max(0) as u64);
+                        header.set_mtime(entry.mtime.as_second().max(0) as u64);
                         header.set_uid(0);
                         header.set_gid(0);
 
@@ -1768,7 +1769,7 @@ impl BackupCleanExt for PbsBackup {
             .client
             .backup_pbs_configuration(uuid)
             .await?;
-        let backup_time = remote.backup_created.timestamp();
+        let backup_time = remote.backup_created.as_second();
         let Some(group_id) = remote.group_id() else {
             return Ok(());
         };

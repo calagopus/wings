@@ -152,7 +152,7 @@ pub struct ApiScheduleCompletionStatus {
     pub uuid: uuid::Uuid,
     pub successful: bool,
     pub errors: HashMap<uuid::Uuid, Cow<'static, str>>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 
 #[derive(ToSchema, Serialize)]
@@ -626,7 +626,7 @@ impl Schedule {
                 status_lock.step = None;
                 drop(status_lock);
 
-                let timestamp = chrono::Utc::now();
+                let timestamp = jiff::Timestamp::now();
 
                 server
                     .websocket
@@ -634,7 +634,7 @@ impl Schedule {
                         WebsocketMessage::builder(WebsocketEvent::ServerScheduleCompleted)
                             .arg(uuid.to_compact_string())
                             .arg(successful.to_compact_string())
-                            .arg(timestamp.to_rfc3339())
+                            .arg(timestamp.to_string())
                             .build(),
                     )
                     .ok();

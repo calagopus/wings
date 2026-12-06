@@ -168,7 +168,7 @@ impl SshSession {
                     "method": authentication_type,
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
         }
         self.server = Some(server);

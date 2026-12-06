@@ -26,7 +26,7 @@ pub enum FilesystemOperation {
         #[schema(value_type = String)]
         destination_path: PathBuf,
 
-        start_time: chrono::DateTime<chrono::Utc>,
+        start_time: jiff::Timestamp,
         #[serde(serialize_with = "serialize_arc")]
         #[schema(value_type = u64)]
         bytes_processed: Arc<AtomicU64>,
@@ -43,7 +43,7 @@ pub enum FilesystemOperation {
         #[schema(value_type = String)]
         destination_path: PathBuf,
 
-        start_time: chrono::DateTime<chrono::Utc>,
+        start_time: jiff::Timestamp,
         #[serde(serialize_with = "serialize_arc")]
         #[schema(value_type = u64)]
         bytes_processed: Arc<AtomicU64>,
@@ -58,7 +58,7 @@ pub enum FilesystemOperation {
         #[schema(value_type = String)]
         destination_path: PathBuf,
 
-        start_time: chrono::DateTime<chrono::Utc>,
+        start_time: jiff::Timestamp,
         #[serde(serialize_with = "serialize_arc")]
         #[schema(value_type = u64)]
         bytes_processed: Arc<AtomicU64>,
@@ -72,7 +72,7 @@ pub enum FilesystemOperation {
         #[schema(value_type = String)]
         destination_path: PathBuf,
 
-        start_time: chrono::DateTime<chrono::Utc>,
+        start_time: jiff::Timestamp,
         #[serde(serialize_with = "serialize_arc")]
         #[schema(value_type = u64)]
         bytes_processed: Arc<AtomicU64>,
@@ -88,7 +88,7 @@ pub enum FilesystemOperation {
         path: PathBuf,
         files: Vec<crate::models::CopyFile>,
 
-        start_time: chrono::DateTime<chrono::Utc>,
+        start_time: jiff::Timestamp,
         #[serde(serialize_with = "serialize_arc")]
         #[schema(value_type = u64)]
         bytes_processed: Arc<AtomicU64>,
@@ -109,7 +109,7 @@ pub enum FilesystemOperation {
         #[schema(value_type = String)]
         destination_path: PathBuf,
 
-        start_time: chrono::DateTime<chrono::Utc>,
+        start_time: jiff::Timestamp,
         #[serde(serialize_with = "serialize_arc")]
         #[schema(value_type = u64)]
         bytes_processed: Arc<AtomicU64>,
@@ -125,7 +125,7 @@ pub enum FilesystemOperation {
         #[schema(value_type = String)]
         destination_path: PathBuf,
 
-        start_time: chrono::DateTime<chrono::Utc>,
+        start_time: jiff::Timestamp,
         #[serde(serialize_with = "serialize_arc")]
         #[schema(value_type = u64)]
         bytes_processed: Arc<AtomicU64>,
@@ -479,7 +479,7 @@ mod tests {
     fn pull(destination: &str) -> FilesystemOperation {
         FilesystemOperation::Pull {
             destination_path: PathBuf::from(destination),
-            start_time: chrono::Utc::now(),
+            start_time: jiff::Timestamp::now(),
             bytes_processed: Arc::new(AtomicU64::new(7)),
             bytes_total: Arc::new(AtomicU64::new(42)),
         }
@@ -489,7 +489,7 @@ mod tests {
         FilesystemOperation::Copy {
             path: PathBuf::from("a"),
             destination_path: PathBuf::from("b"),
-            start_time: chrono::Utc::now(),
+            start_time: jiff::Timestamp::now(),
             bytes_processed: Arc::default(),
             bytes_total: Arc::default(),
             files_processed: Arc::default(),

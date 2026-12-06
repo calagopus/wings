@@ -16,7 +16,7 @@ mod get {
         name: compact_str::CompactString,
         compression_type: crate::io::compression::CompressionType,
         size: u64,
-        last_modified: chrono::DateTime<chrono::Utc>,
+        last_modified: jiff::Timestamp,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -52,7 +52,7 @@ mod get {
                 compression_type: crate::io::compression::CompressionType::from_file_name(&name),
                 name,
                 size: metadata.len(),
-                last_modified: chrono::DateTime::from_timestamp(
+                last_modified: jiff::Timestamp::new(
                     metadata
                         .modified()
                         .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
@@ -60,6 +60,7 @@ mod get {
                         .as_secs() as i64,
                     0,
                 )
+                .ok()
                 .unwrap_or_default(),
             });
         }

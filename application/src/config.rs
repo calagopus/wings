@@ -1765,6 +1765,18 @@ type ReloadHandle =
     tracing_subscriber::reload::Handle<Targets, Layered<LevelFilter, tracing_subscriber::Registry>>;
 
 const LOG_CHANNEL_LINES: usize = 4096;
+
+struct LocalTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(
+            w,
+            "{}",
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %z")
+        )
+    }
+}
 const LEGACY_LIMITS_WARNING: &str = "migrated api.server_remote_download_limit to limits.server_concurrent_pulls, the old key is no longer used";
 const LEGACY_BANDWIDTH_WARNING: &str =
     "migrated docker.bandwidth.enabled to docker.bandwidth.backend, the old key is no longer used";
@@ -1880,9 +1892,7 @@ impl Config {
             tracing_subscriber::reload::Layer::new(initial_filter);
 
         let fmt_layer = tracing_subscriber::fmt::layer()
-            .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new(
-                "%Y-%m-%d %H:%M:%S %z".to_string(),
-            ))
+            .with_timer(LocalTimer)
             .with_writer(stdout_writer.and(file_appender))
             .with_ansi(std::io::stdout().is_terminal())
             .with_target(false)

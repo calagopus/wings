@@ -24,7 +24,7 @@ const META_FILE: &str = "meta.json";
 const META_TEMPORARY_FILE: &str = "meta.json.tmp";
 const META_SIZE_CAP: usize = 64 * 1024;
 const MAX_RESTORATIONS: usize = 64;
-const RESTORATION_LIFETIME: chrono::Duration = chrono::Duration::hours(1);
+const RESTORATION_LIFETIME: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -40,7 +40,7 @@ pub struct TrashMeta {
     pub directory: bool,
     pub size: u64,
     #[serde(alias = "deleted_at")]
-    pub deleted: chrono::DateTime<chrono::Utc>,
+    pub deleted: jiff::Timestamp,
     pub source: TrashSource,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restorations: Vec<TrashRestoration>,
@@ -52,7 +52,7 @@ pub struct TrashRestoration {
     pub inner: compact_str::CompactString,
     pub destination: compact_str::CompactString,
     pub directory: bool,
-    pub restored_at: chrono::DateTime<chrono::Utc>,
+    pub restored_at: jiff::Timestamp,
     pub dev: u64,
     pub ino: u64,
 }
@@ -99,12 +99,12 @@ pub struct TrashEntry {
     pub directory: bool,
     pub file: bool,
     pub size: u64,
-    pub deleted: chrono::DateTime<chrono::Utc>,
+    pub deleted: jiff::Timestamp,
 }
 
 #[derive(Clone, Copy)]
 enum PurgeUntil {
-    Expired(chrono::DateTime<chrono::Utc>),
+    Expired(jiff::Timestamp),
     Headroom(i64),
     NotFull,
     BelowUsageThreshold,
@@ -671,7 +671,7 @@ impl TrashManager {
             name: name.as_str().into(),
             directory: file_type.is_dir(),
             size,
-            deleted: chrono::Utc::now(),
+            deleted: jiff::Timestamp::now(),
             source,
             restorations: Vec::new(),
         };
@@ -881,7 +881,7 @@ impl TrashManager {
                     inner: inner.to_string_lossy().as_ref().into(),
                     destination: target.to_string_lossy().as_ref().into(),
                     directory: metadata.is_dir(),
-                    restored_at: chrono::Utc::now(),
+                    restored_at: jiff::Timestamp::now(),
                     dev,
                     ino,
                 }
@@ -911,7 +911,7 @@ impl TrashManager {
             return false;
         }
 
-        let cutoff = chrono::Utc::now() - RESTORATION_LIFETIME;
+        let cutoff = jiff::Timestamp::now() - RESTORATION_LIFETIME;
         if meta
             .restorations
             .iter()
@@ -1069,7 +1069,7 @@ impl TrashManager {
         uuid: uuid::Uuid,
         meta: &mut TrashMeta,
     ) -> Result<(), anyhow::Error> {
-        let cutoff = chrono::Utc::now() - RESTORATION_LIFETIME;
+        let cutoff = jiff::Timestamp::now() - RESTORATION_LIFETIME;
         meta.restorations
             .retain(|restoration| restoration.restored_at >= cutoff);
         let excess = meta.restorations.len().saturating_sub(MAX_RESTORATIONS);
@@ -1238,8 +1238,11 @@ impl TrashManager {
             return 0;
         };
 
-        let cutoff = chrono::Utc::now()
-            - chrono::Duration::seconds(i64::try_from(retention).unwrap_or(i64::MAX));
+        let cutoff = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_secs(
+                i64::try_from(retention).unwrap_or(i64::MAX),
+            ))
+            .unwrap_or(jiff::Timestamp::MIN);
 
         self.purge_oldest_while(server, PurgeUntil::Expired(cutoff))
             .await
@@ -1339,7 +1342,7 @@ impl TrashManager {
                 ip: None,
                 metadata: Some(serde_json::json!({ "count": count })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
     }
 
@@ -1445,7 +1448,7 @@ mod tests {
     async fn age_restorations(server: &Server, uuid: uuid::Uuid) {
         let mut entries = server.filesystem.trash.entries.write().await;
         for restoration in &mut entries.get_mut(&uuid).unwrap().restorations {
-            restoration.restored_at = chrono::Utc::now() - chrono::Duration::hours(2);
+            restoration.restored_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2);
         }
     }
 
@@ -1593,7 +1596,7 @@ mod tests {
                     name: "gone.txt".into(),
                     directory: false,
                     size: 0,
-                    deleted: chrono::Utc::now(),
+                    deleted: jiff::Timestamp::now(),
                     source: TrashSource::Api,
                     restorations: Vec::new(),
                 })
@@ -1636,7 +1639,7 @@ mod tests {
                 .await
                 .get_mut(&old.uuid)
                 .unwrap()
-                .deleted = chrono::Utc::now() - chrono::Duration::hours(2);
+                .deleted = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2);
             let new = server
                 .filesystem
                 .trash
@@ -1681,7 +1684,7 @@ mod tests {
                 .await
                 .get_mut(&old.uuid)
                 .unwrap()
-                .deleted = chrono::Utc::now() - chrono::Duration::hours(1);
+                .deleted = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
             let new = server
                 .filesystem
                 .trash
@@ -1727,7 +1730,7 @@ mod tests {
                 .await
                 .get_mut(&old.uuid)
                 .unwrap()
-                .deleted = chrono::Utc::now() - chrono::Duration::hours(1);
+                .deleted = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
             let new = server
                 .filesystem
                 .trash

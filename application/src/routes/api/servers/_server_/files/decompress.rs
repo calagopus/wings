@@ -117,7 +117,7 @@ mod post {
                 crate::server::filesystem::operations::FilesystemOperation::Decompress {
                     path: source,
                     destination_path: root.clone(),
-                    start_time: chrono::Utc::now(),
+                    start_time: jiff::Timestamp::now(),
                     bytes_processed: progress.clone(),
                     bytes_total: total.clone(),
                     files_processed: files_processed.clone(),

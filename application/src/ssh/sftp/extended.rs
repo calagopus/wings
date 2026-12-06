@@ -497,7 +497,7 @@ pub async fn handle_extended(
                     "files": [sftp_session.server.filesystem.relative_path(&destination_path)],
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
 
             Ok(russh_sftp::protocol::Packet::Status(Status {
@@ -698,7 +698,7 @@ pub async fn handle_extended(
                     "files": [sftp_session.server.filesystem.relative_path(&linkpath)],
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             });
 
             Ok(russh_sftp::protocol::Packet::Status(Status {
@@ -952,7 +952,7 @@ pub async fn handle_extended(
                     ],
                 })),
                 schedule: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             };
 
             if sftp_session

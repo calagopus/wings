@@ -17,7 +17,7 @@ pub struct FileMeta<S = ()> {
     pub file_type: FileType,
     pub mode: u32,
     pub size: u64,
-    pub mtime: chrono::DateTime<chrono::Utc>,
+    pub mtime: jiff::Timestamp,
     pub symlink: S,
 }
 
@@ -49,22 +49,19 @@ impl<S> FileMeta<S> {
             r#virtual: true,
             mime: detected_mime.mime,
             modified: self.mtime,
-            created: chrono::DateTime::from_timestamp(0, 0).unwrap_or_default(),
+            created: jiff::Timestamp::new(0, 0).ok().unwrap_or_default(),
         }
     }
 }
 
 pub enum TreeEntry<S> {
-    Dir {
-        mode: u32,
-        mtime: chrono::DateTime<chrono::Utc>,
-    },
+    Dir { mode: u32, mtime: jiff::Timestamp },
     File(FileMeta<S>),
 }
 
 pub struct TreeNode<S = ()> {
     pub size: u64,
-    pub mtime: chrono::DateTime<chrono::Utc>,
+    pub mtime: jiff::Timestamp,
     pub mode: u32,
     pub has_explicit_entry: bool,
     pub dirs: thin_vec::ThinVec<(CompactString, TreeNode<S>)>,
@@ -209,7 +206,7 @@ impl<S> TreeNode<S> {
             r#virtual: true,
             mime: MimeCacheValue::directory().mime,
             modified: self.mtime,
-            created: chrono::DateTime::from_timestamp(0, 0).unwrap_or_default(),
+            created: jiff::Timestamp::new(0, 0).ok().unwrap_or_default(),
         }
     }
 
@@ -230,7 +227,10 @@ impl<S> TreeNode<S> {
                 file_type: FileType::Dir,
                 permissions: PortablePermissions::from_mode_dir(mode),
                 size: 0,
-                modified: node.has_explicit_entry.then(|| node.mtime.into()),
+                modified: node
+                    .has_explicit_entry
+                    .then(|| std::time::SystemTime::try_from(node.mtime).ok())
+                    .flatten(),
                 created: None,
             });
         }
@@ -240,7 +240,7 @@ impl<S> TreeNode<S> {
                 file_type: meta.file_type,
                 permissions: PortablePermissions::from_mode_file(meta.mode),
                 size: meta.size,
-                modified: Some(meta.mtime.into()),
+                modified: std::time::SystemTime::try_from(meta.mtime).ok(),
                 created: None,
             });
         }

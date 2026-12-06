@@ -220,7 +220,7 @@ pub async fn listen_jwt(websocket_handler: &ServerWebsocketHandler) {
         let socket_jwt_guard = websocket_handler.socket_jwt.read().await;
         if let Some(jwt) = socket_jwt_guard.as_ref() {
             if let Some(expiration) = jwt.base.expiration_time {
-                if expiration < chrono::Utc::now().timestamp() {
+                if expiration < jiff::Timestamp::now().as_second() {
                     websocket_handler
                         .send_message(
                             WebsocketMessage::builder(WebsocketEvent::TokenExpired).build(),
@@ -231,7 +231,7 @@ pub async fn listen_jwt(websocket_handler: &ServerWebsocketHandler) {
                     websocket_handler.socket_jwt.write().await.take();
 
                     tracing::debug!("jwt expired for websocket connection, removing jwt");
-                } else if expiration - 60 < chrono::Utc::now().timestamp() {
+                } else if expiration - 60 < jiff::Timestamp::now().as_second() {
                     websocket_handler
                         .send_message(
                             WebsocketMessage::builder(WebsocketEvent::TokenExpiring).build(),

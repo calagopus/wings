@@ -28,11 +28,12 @@ pub struct Inspect {
 }
 
 impl Inspect {
-    pub fn started_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        chrono::DateTime::parse_from_rfc3339(&self.state.started_at)
+    pub fn started_at(&self) -> Option<jiff::Timestamp> {
+        self.state
+            .started_at
+            .parse::<jiff::Timestamp>()
             .ok()
-            .map(|started_at| started_at.with_timezone(&chrono::Utc))
-            .filter(|started_at| started_at.timestamp() > 0)
+            .filter(|started_at| started_at.as_second() > 0)
     }
 }
 
@@ -280,11 +281,11 @@ mod tests {
             serde_json::from_str(r#"{"State":{"StartedAt":"2026-11-26T15:20:44.7839219Z"}}"#)
                 .unwrap();
 
-        let expected = chrono::NaiveDate::from_ymd_opt(2026, 11, 26)
+        let expected = jiff::civil::date(2026, 11, 26)
+            .at(15, 20, 44, 783_921_900)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap()
-            .and_hms_nano_opt(15, 20, 44, 783_921_900)
-            .unwrap()
-            .and_utc();
+            .timestamp();
         assert_eq!(inspect.started_at(), Some(expected));
     }
 

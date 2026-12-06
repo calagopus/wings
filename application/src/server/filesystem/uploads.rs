@@ -14,7 +14,7 @@ use utoipa::ToSchema;
 pub const PART_SUFFIX: &str = ".upload-part";
 
 const NAME_MAX: usize = 255;
-const INACTIVE_RETENTION: chrono::Duration = chrono::Duration::hours(24);
+const INACTIVE_RETENTION: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
 const IN_PLACE_OVERWRITE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Serializes every writer of one staging file, keyed by server and part path.
@@ -64,7 +64,7 @@ pub struct Upload {
     pub user: uuid::Uuid,
     pub user_name: Option<compact_str::CompactString>,
     pub resumable: bool,
-    pub started: chrono::DateTime<chrono::Utc>,
+    pub started: jiff::Timestamp,
 
     total: AtomicU64,
     uploaded: AtomicU64,
@@ -77,7 +77,7 @@ impl Upload {
     pub fn set_progress(&self, uploaded: u64) {
         self.uploaded.store(uploaded, Ordering::Relaxed);
         self.updated
-            .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+            .store(jiff::Timestamp::now().as_millisecond(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -89,11 +89,12 @@ impl Upload {
     fn deactivate(&self) {
         self.active.store(false, Ordering::Relaxed);
         self.updated
-            .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+            .store(jiff::Timestamp::now().as_millisecond(), Ordering::Relaxed);
     }
 
-    fn updated_at(&self) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp_millis(self.updated.load(Ordering::Relaxed))
+    fn updated_at(&self) -> jiff::Timestamp {
+        jiff::Timestamp::from_millisecond(self.updated.load(Ordering::Relaxed))
+            .ok()
             .unwrap_or(self.started)
     }
 
@@ -162,8 +163,8 @@ pub struct UploadEntry {
     pub resumable: bool,
     pub active: bool,
 
-    pub started: Option<chrono::DateTime<chrono::Utc>>,
-    pub updated: Option<chrono::DateTime<chrono::Utc>>,
+    pub started: Option<jiff::Timestamp>,
+    pub updated: Option<jiff::Timestamp>,
 }
 
 impl UploadEntry {
@@ -229,7 +230,7 @@ impl UploadManager {
         } = new;
 
         let key = filesystem.relative_path(part);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         Self::prune(&self.uploads, filesystem).await;
 
@@ -254,7 +255,7 @@ impl UploadManager {
                     started: now,
                     total: AtomicU64::new(total.unwrap_or(0)),
                     uploaded: AtomicU64::new(uploaded),
-                    updated: AtomicI64::new(now.timestamp_millis()),
+                    updated: AtomicI64::new(now.as_millisecond()),
                     active: AtomicBool::new(true),
                 });
 
@@ -286,7 +287,7 @@ impl UploadManager {
         uploads: &RwLock<HashMap<PathBuf, Arc<Upload>>>,
         filesystem: &super::cap::CapFilesystem,
     ) {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let candidates: Vec<(PathBuf, Arc<Upload>, i64)> = uploads
             .read()
             .await
@@ -305,7 +306,7 @@ impl UploadManager {
         for (key, upload, updated) in candidates {
             // only a missing file counts, never an unreadable one - a closed or uninitialized
             // filesystem errors on every path, and would otherwise retire every record at once
-            let gone = now.signed_duration_since(upload.updated_at()) >= INACTIVE_RETENTION
+            let gone = now.duration_since(upload.updated_at()) >= INACTIVE_RETENTION
                 || matches!(filesystem.async_metadata(&key).await,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound);
 

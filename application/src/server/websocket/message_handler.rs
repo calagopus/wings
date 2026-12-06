@@ -146,7 +146,7 @@ pub async fn handle_message(
                         ip: user_ip,
                         metadata: None,
                         schedule: None,
-                        timestamp: chrono::Utc::now(),
+                        timestamp: jiff::Timestamp::now(),
                     });
                 }
                 Err(PowerActionError::User(message)) => {
@@ -201,7 +201,7 @@ pub async fn handle_message(
                         "command": raw_command,
                     })),
                     schedule: None,
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
         }

@@ -87,7 +87,7 @@ pub struct ResticDirectoryEntry {
     path: PathBuf,
     mode: u32,
     size: Option<u64>,
-    mtime: chrono::DateTime<chrono::Utc>,
+    mtime: jiff::Timestamp,
 }
 
 fn build_tree(entries: Vec<ResticDirectoryEntry>) -> TreeNode {
@@ -943,7 +943,7 @@ impl BackupExt for ResticBackup {
                                 .unix_permissions(header.mode()?)
                                 .large_file(header.size()? >= u32::MAX as u64);
                         if let Ok(mtime) = header.mtime()
-                            && let Some(mtime) = chrono::DateTime::from_timestamp(mtime as i64, 0)
+                            && let Some(mtime) = jiff::Timestamp::new(mtime as i64, 0).ok()
                             && let Some(mtime) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {
@@ -1889,7 +1889,7 @@ impl VirtualReadableFilesystem for VirtualResticBackup {
                                 .large_file(header.size()? >= u32::MAX as u64);
 
                         if let Ok(mtime) = header.mtime()
-                            && let Some(mtime) = chrono::DateTime::from_timestamp(mtime as i64, 0)
+                            && let Some(mtime) = jiff::Timestamp::new(mtime as i64, 0).ok()
                             && let Some(mtime) =
                                 crate::server::filesystem::archive::zip_datetime(mtime)
                         {
@@ -2183,7 +2183,7 @@ impl VirtualReadableFilesystem for VirtualResticBackup {
                 path: PathBuf,
                 mode: u32,
                 size: u64,
-                mtime: chrono::DateTime<chrono::Utc>,
+                mtime: jiff::Timestamp,
             },
         }
 
@@ -2248,7 +2248,7 @@ impl VirtualReadableFilesystem for VirtualResticBackup {
 
                                     if let Ok(mtime) = header.mtime()
                                         && let Some(mtime) =
-                                            chrono::DateTime::from_timestamp(mtime as i64, 0)
+                                            jiff::Timestamp::new(mtime as i64, 0).ok()
                                         && let Some(mtime) =
                                             crate::server::filesystem::archive::zip_datetime(mtime)
                                     {
@@ -2384,7 +2384,7 @@ impl VirtualReadableFilesystem for VirtualResticBackup {
                                 header.set_path(&entry_path)?;
                                 header.set_size(size);
                                 header.set_mode(mode);
-                                header.set_mtime(mtime.timestamp() as u64);
+                                header.set_mtime(mtime.as_second() as u64);
                                 header.set_entry_type(tar::EntryType::Regular);
                                 header.set_cksum();
 
@@ -2656,7 +2656,8 @@ impl VirtualReadableFilesystem for VirtualResticBackup {
                                     uid: 0,
                                     gid: 0,
                                     mode,
-                                    modified: mtime.into(),
+                                    modified: std::time::SystemTime::try_from(mtime)
+                                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
                                 };
 
                                 let mut child = spawn_restic(false, &entry_path)?;

@@ -44,7 +44,9 @@ mod get {
     #[derive(ToSchema, Serialize)]
     struct Response<'a> {
         version: &'a str,
-        local_time: chrono::DateTime<chrono::Local>,
+        #[schema(value_type = String, format = DateTime)]
+        #[serde(serialize_with = "serialize_local_time")]
+        local_time: jiff::ZonedDateTime,
         container_type: crate::routes::AppContainerType,
 
         #[schema(inline)]
@@ -59,6 +61,13 @@ mod get {
 
         #[schema(inline)]
         upgrade: Option<ResponseUpgrade>,
+    }
+
+    fn serialize_local_time<S: serde::Serializer>(
+        time: &jiff::ZonedDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&time.timestamp().display_with_offset(time.offset()))
     }
 
     #[utoipa::path(get, path = "/", responses(
@@ -117,7 +126,7 @@ mod get {
 
         ApiResponse::new_serialized(Response {
             version: &state.version,
-            local_time: chrono::Local::now(),
+            local_time: jiff::ZonedDateTime::now(),
             container_type: state.container_type,
             cpu: ResponseCpu {
                 name: cpu.name(),

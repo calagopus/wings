@@ -87,7 +87,7 @@ pub struct ApiActivity {
 
     ip: Option<compact_str::CompactString>,
     schedule: Option<uuid::Uuid>,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +98,7 @@ pub struct Activity {
 
     pub ip: Option<IpAddr>,
     pub schedule: Option<uuid::Uuid>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 
 const CHANNEL_CAPACITY: usize = 5120;
@@ -247,8 +247,8 @@ fn merge_activities(activities: Vec<Activity>) -> Vec<Activity> {
                 Some((existing, files_acc)) => {
                     let dt = activity
                         .timestamp
-                        .signed_duration_since(existing.timestamp)
-                        .num_seconds()
+                        .duration_since(existing.timestamp)
+                        .as_secs()
                         .abs();
                     if dt <= 60 {
                         files_acc.extend(take_files(&mut activity));
@@ -280,8 +280,8 @@ fn merge_activities(activities: Vec<Activity>) -> Vec<Activity> {
                 Some((existing, files_acc)) => {
                     let dt = activity
                         .timestamp
-                        .signed_duration_since(existing.timestamp)
-                        .num_seconds()
+                        .duration_since(existing.timestamp)
+                        .as_secs()
                         .abs();
                     if dt <= 60 {
                         files_acc.extend(take_files(&mut activity));
@@ -344,9 +344,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn ts(secs: i64) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap()
-            + chrono::Duration::seconds(secs)
+    fn ts(secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::new(1_700_000_000, 0).ok().unwrap() + jiff::SignedDuration::from_secs(secs)
     }
 
     fn act(

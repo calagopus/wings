@@ -47,7 +47,7 @@ impl HistoryStates {
 
 #[derive(ToSchema, Serialize, Debug, PartialEq)]
 pub struct HistoryPoint {
-    pub start: chrono::DateTime<chrono::Utc>,
+    pub start: jiff::Timestamp,
     pub states: Option<HistoryStates>,
     /// Seconds with container stats within this point.
     pub sampled_seconds: Option<u64>,
@@ -69,7 +69,7 @@ pub struct HistoryPoint {
 /// Configured limits, excluding memory overhead and CPU boosts, `0` is unlimited.
 #[derive(ToSchema, Serialize, Debug, PartialEq)]
 pub struct HistoryLimits {
-    pub since: chrono::DateTime<chrono::Utc>,
+    pub since: jiff::Timestamp,
     pub memory_limit_bytes: u64,
     pub cpu_limit: u64,
 }
@@ -84,8 +84,8 @@ pub struct History {
 }
 
 impl History {
-    fn timestamp(secs: i64) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(secs, 0).unwrap_or_default()
+    fn timestamp(secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::new(secs, 0).ok().unwrap_or_default()
     }
 
     /// Bounds `[start, end)` of point `i` when the range is split into `points` equal slices.
@@ -397,7 +397,7 @@ impl ResourceHistory {
     }
 
     async fn prune(&self, known: Option<HashSet<uuid::Uuid>>) {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         if let Err(err) = self
             .with_storage(move |storage| storage.prune(now, known.as_ref()))
             .await
@@ -421,7 +421,7 @@ impl ResourceHistory {
 
         loop {
             tick.tick().await;
-            let now = chrono::Utc::now().timestamp();
+            let now = jiff::Timestamp::now().as_second();
 
             let tiers = self.configured_tiers();
             if applied.as_ref() != Some(&tiers) {

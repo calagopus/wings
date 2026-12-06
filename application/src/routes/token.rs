@@ -105,7 +105,7 @@ mod tests {
     use std::path::Path;
 
     fn sign(state: &crate::routes::AppState, scope: &str) -> Result<String, anyhow::Error> {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let claims = serde_json::json!({
             "scope": scope,
             "iss": "panel",
