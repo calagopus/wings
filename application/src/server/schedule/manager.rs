@@ -73,7 +73,7 @@ impl ScheduleManager {
             let schedule = schedules.iter_mut().find(|s| s.uuid == raw_schedule.uuid);
 
             if let Some(schedule) = schedule {
-                if schedule.triggers != raw_schedule.triggers {
+                if schedule.raw_triggers != raw_schedule.triggers {
                     schedule.recreate_triggers(server.clone(), raw_schedule.triggers.clone());
                 }
 

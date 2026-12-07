@@ -308,6 +308,7 @@ pub struct Schedule {
     pub status: Arc<RwLock<ScheduleStatus>>,
     pub completion_status: Arc<Mutex<Option<ApiScheduleCompletionStatus>>>,
 
+    raw_triggers: Vec<ScheduleTrigger>,
     trigger_tasks: Vec<tokio::task::JoinHandle<()>>,
 
     next_execution_context: Arc<Mutex<Option<ScheduleExecutionContext>>>,
@@ -334,6 +335,7 @@ impl Schedule {
         let completion_status = Arc::new(Mutex::new(None));
         let next_execution_context = Arc::new(Mutex::new(None));
 
+        let raw_triggers = raw_schedule.triggers.clone();
         let (triggers, trigger_tasks) = Self::create_trigger_tasks(
             raw_schedule.uuid,
             server.clone(),
@@ -349,6 +351,7 @@ impl Schedule {
             raw_actions: Arc::clone(&raw_actions),
             status: Arc::clone(&status),
             completion_status: Arc::clone(&completion_status),
+            raw_triggers,
             trigger_tasks,
             next_execution_context: Arc::clone(&next_execution_context),
             executor_task: Self::create_executor_task(
@@ -392,6 +395,7 @@ impl Schedule {
             task.abort();
         }
 
+        self.raw_triggers = triggers.clone();
         let (triggers, tasks) = Self::create_trigger_tasks(
             self.uuid,
             server,
