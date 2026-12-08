@@ -36,7 +36,17 @@ mod get {
 
         crate::routes::token::verify::<crate::remote::jwt::BasePayload>(&state, token, "transfer")?;
 
-        ApiResponse::new_serialized(TransferCapabilities::from_config(&state.config.load())).ok()
+        let mut capabilities = TransferCapabilities::from_config(&state.config.load());
+        match crate::server::backup::adapters::ddup_bak::get_repository(&state.config).await {
+            Ok(repository) => {
+                capabilities.ddup_bak_hash_algorithm = Some(repository.hash_algorithm().into());
+            }
+            Err(err) => {
+                tracing::warn!("failed to open ddup-bak repository for transfer query: {err:#}");
+            }
+        }
+
+        ApiResponse::new_serialized(capabilities).ok()
     }
 }
 

@@ -1218,9 +1218,9 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "ddup-bak"
-version = "0.13.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fca9aa26a25d54087e7bef3d4443f18171b263e6699749c7b391fa3d3bf64f6d"
+checksum = "b94f7ab2655f08984ecfb2df78c0b02a2714cf008252a9753d06e2075f0a1c9f"
 dependencies = [
  "blake2",
  "blake3",

@@ -206,6 +206,28 @@ impl DdupBakBackup {
             .join(uuid.to_string())
     }
 
+    /// `ddup-sha256` checksum: archive file length and SHA-256 of the archive file.
+    pub async fn archive_checksum(path: &Path) -> Result<String, anyhow::Error> {
+        let mut hasher = sha2::Sha256::new();
+        let mut file = tokio::fs::File::open(path).await?;
+
+        let mut buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
+        loop {
+            let bytes_read = file.read(&mut buffer).await?;
+            if bytes_read == 0 {
+                break;
+            }
+
+            hasher.safe_update(&buffer, bytes_read)?;
+        }
+
+        Ok(format!(
+            "{}-{}",
+            file.metadata().await?.len(),
+            hex::encode(hasher.finalize())
+        ))
+    }
+
     fn dump_entry(&self) -> Option<&Entry> {
         self.archive
             .entries()
@@ -537,25 +559,8 @@ impl BackupCreateExt for DdupBakBackup {
             (_, Ok(Err(err))) => return Err(err),
         };
 
-        let mut hasher = sha2::Sha256::new();
-        let mut file = tokio::fs::File::open(path).await?;
-
-        let mut buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
-        loop {
-            let bytes_read = file.read(&mut buffer).await?;
-            if bytes_read == 0 {
-                break;
-            }
-
-            hasher.safe_update(&buffer, bytes_read)?;
-        }
-
         Ok(RawServerBackup {
-            checksum: format!(
-                "{}-{}",
-                file.metadata().await?.len(),
-                hex::encode(hasher.finalize())
-            ),
+            checksum: Self::archive_checksum(&path).await?,
             checksum_type: "ddup-sha256".into(),
             size: total_size,
             files: total_files,
@@ -658,25 +663,8 @@ impl BackupStreamCreateExt for DdupBakBackup {
 
         let total_size = result?;
 
-        let mut hasher = sha2::Sha256::new();
-        let mut file = tokio::fs::File::open(path).await?;
-
-        let mut buffer = crate::io::mem_buffer(crate::BUFFER_SIZE);
-        loop {
-            let bytes_read = file.read(&mut buffer).await?;
-            if bytes_read == 0 {
-                break;
-            }
-
-            hasher.safe_update(&buffer, bytes_read)?;
-        }
-
         Ok(RawServerBackup {
-            checksum: format!(
-                "{}-{}",
-                file.metadata().await?.len(),
-                hex::encode(hasher.finalize())
-            ),
+            checksum: Self::archive_checksum(&path).await?,
             checksum_type: "ddup-sha256".into(),
             size: total_size,
             files: 0,

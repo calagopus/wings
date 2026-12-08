@@ -28,6 +28,7 @@ const MAX_ROOT_FILES_LEN: usize = 4 * 1024 * 1024;
 
 mod _server_;
 mod capabilities;
+mod ddup_bak;
 mod files;
 mod query;
 mod ws;
@@ -232,14 +233,18 @@ mod post {
             }
         };
 
-        let allowed_backups: std::collections::HashSet<uuid::Uuid> = {
+        let (allowed_backups, database_backups) = {
             let configuration = server.configuration.read().await;
-            configuration
+            let allowed: std::collections::HashSet<uuid::Uuid> = configuration
                 .backups
                 .iter()
                 .chain(&configuration.database_backups)
                 .copied()
-                .collect()
+                .collect();
+            let database: std::collections::HashSet<uuid::Uuid> =
+                configuration.database_backups.iter().copied().collect();
+
+            (allowed, database)
         };
 
         let handle = tokio::spawn({
@@ -263,6 +268,7 @@ mod post {
                                 state.0.clone(),
                                 listener.clone(),
                                 allowed_backups,
+                                database_backups,
                             );
 
                         loop {
@@ -759,6 +765,7 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
             )),
         )
         .nest("/query", query::router(state))
+        .nest("/ddup-bak", ddup_bak::router(state))
         .nest(
             "/ws",
             ws::router(state).route_layer(axum::middleware::from_fn_with_state(

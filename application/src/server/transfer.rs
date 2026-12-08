@@ -184,11 +184,30 @@ impl std::str::FromStr for TransferArchiveFormat {
     }
 }
 
+#[derive(ToSchema, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DdupBakHashAlgorithm {
+    Blake2b256,
+    Blake3,
+}
+
+impl From<ddup_bak::chunks::HashAlgorithm> for DdupBakHashAlgorithm {
+    fn from(algorithm: ddup_bak::chunks::HashAlgorithm) -> Self {
+        match algorithm {
+            ddup_bak::chunks::HashAlgorithm::Blake2b256 => Self::Blake2b256,
+            ddup_bak::chunks::HashAlgorithm::Blake3 => Self::Blake3,
+        }
+    }
+}
+
 #[derive(ToSchema, Deserialize, Serialize, Clone, Copy)]
 pub struct TransferCapabilities {
     pub wings_archive_format: super::filesystem::archive::ArchiveFormat,
     pub wings_archive_compression_level: CompressionLevel,
     pub disk_limiter_mode: super::filesystem::limiter::DiskLimiterMode,
+    /// Set only by destinations that accept ddup-bak backups, to the hash their repository uses.
+    #[serde(default)]
+    pub ddup_bak_hash_algorithm: Option<DdupBakHashAlgorithm>,
 }
 
 impl TransferCapabilities {
@@ -197,6 +216,7 @@ impl TransferCapabilities {
             wings_archive_format: config.system.backups.wings.archive_format,
             wings_archive_compression_level: config.system.backups.compression_level,
             disk_limiter_mode: config.system.disk_limiter_mode,
+            ddup_bak_hash_algorithm: None,
         }
     }
 }
@@ -731,6 +751,11 @@ impl OutgoingServerTransfer {
                 &bytes_archived,
                 &bytes_sent,
                 &bytes_total,
+                crate::server::backup::transfer::TransferDestination {
+                    client: Self::destination_client(proxy.as_ref()),
+                    url: url.clone(),
+                    token: token.clone(),
+                },
             );
             for backup in &backups {
                 form = backup_sender.append_part(form, *backup).await;

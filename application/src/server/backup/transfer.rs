@@ -2,12 +2,14 @@ use crate::{
     io::{
         abort::{AbortListener, AbortReader},
         counting_reader::AsyncCountingReader,
+        fallible_reader::{FalliblePipeReader, FallibleReader},
         hash_reader::{AsyncHashReader, HashReader},
         limited_reader::LimitedReader,
     },
     server::{
         backup::adapters::wings::WingsBackupFile,
         filesystem::archive::{ArchiveFormat, StreamableArchiveFormat},
+        transfer::DdupBakHashAlgorithm,
     },
 };
 use futures::{FutureExt, TryStreamExt};
@@ -26,6 +28,139 @@ use tokio::sync::Mutex;
 
 const MAX_CHECKSUM_LEN: usize = 1024;
 const MAX_IGNORE_LEN: usize = 64 * 1024;
+pub const MAX_DDUP_BAK_CHUNKS: usize = 16 * 1024;
+
+#[derive(Clone)]
+pub struct TransferDestination {
+    pub client: reqwest::Client,
+    pub url: String,
+    pub token: String,
+}
+
+impl TransferDestination {
+    async fn existing_ddup_bak_chunks(
+        &self,
+        backup: uuid::Uuid,
+        chunks: &[ddup_bak::chunks::ChunkHash],
+    ) -> Result<Vec<ddup_bak::chunks::ChunkHash>, anyhow::Error> {
+        #[derive(Serialize)]
+        struct Request {
+            backup: uuid::Uuid,
+            chunks: Vec<String>,
+        }
+
+        #[derive(Deserialize)]
+        struct Response {
+            chunks: Vec<compact_str::CompactString>,
+        }
+
+        let mut url = reqwest::Url::parse(&self.url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("transfer url cannot be a base"))?
+            .pop_if_empty()
+            .extend(["ddup-bak", "chunks"]);
+
+        let response: Response = self
+            .client
+            .post(url)
+            .header("Authorization", &self.token)
+            .header("Accept", "application/json")
+            .json(&Request {
+                backup,
+                chunks: chunks.iter().map(hex::encode).collect(),
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let mut existing = Vec::with_capacity(response.chunks.len());
+        for chunk in response.chunks {
+            let mut hash = [0; 32];
+            hex::decode_to_slice(chunk.as_bytes(), &mut hash)?;
+            existing.push(hash);
+        }
+
+        Ok(existing)
+    }
+
+    async fn open_ddup_bak_export(
+        self,
+        repository: Arc<ddup_bak::repository::Repository>,
+        backup: uuid::Uuid,
+        exports: Arc<parking_lot::Mutex<DdupBakExports>>,
+    ) -> Result<FalliblePipeReader, anyhow::Error> {
+        let chunks = tokio::task::spawn_blocking({
+            let repository = Arc::clone(&repository);
+
+            move || repository.archive_chunks(&backup.to_string())
+        })
+        .await??;
+
+        // Chunks an earlier backup of this transfer carries are present by the time this one is
+        // imported, since the destination imports in order and fails the transfer otherwise.
+        let mut remote: HashSet<_> = {
+            let exports = exports.lock();
+            chunks
+                .iter()
+                .filter(|chunk| exports.chunks.contains(*chunk))
+                .copied()
+                .collect()
+        };
+
+        let carried = remote.len();
+        let unknown: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| !remote.contains(*chunk))
+            .copied()
+            .collect();
+
+        let mut batches = unknown.chunks(MAX_DDUP_BAK_CHUNKS).peekable();
+        if batches.peek().is_none() {
+            self.existing_ddup_bak_chunks(backup, &[]).await?;
+        }
+        for batch in batches {
+            remote.extend(self.existing_ddup_bak_chunks(backup, batch).await?);
+        }
+
+        tracing::debug!(
+            backup = %backup,
+            "destination holds {} of {} ddup-bak chunks, {carried} of them from earlier backups in this transfer",
+            remote.len(),
+            chunks.len()
+        );
+
+        let mut export = tokio::task::spawn_blocking(move || {
+            repository.export_archive(&backup.to_string(), &remote)
+        })
+        .await??;
+
+        let (reader, writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
+        let (reader, signal) = FallibleReader::new_with_eof(reader);
+
+        let mut exports = exports.lock();
+        exports.chunks.extend(chunks);
+        exports.tasks.push(tokio::task::spawn_blocking(move || {
+            match crate::io::pipe::copy_and_shutdown(&mut export, &mut writer.into_sync()) {
+                Ok(true) => signal.succeed(),
+                Ok(false) => signal.fail("destination stopped reading"),
+                Err(err) => {
+                    tracing::error!(backup = %backup, "failed to export ddup-bak backup: {err}");
+                    signal.fail(err);
+                }
+            }
+        }));
+
+        Ok(reader)
+    }
+}
+
+#[derive(Default)]
+struct DdupBakExports {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    chunks: HashSet<ddup_bak::chunks::ChunkHash>,
+}
 
 pub struct BackupSender {
     state: crate::routes::State,
@@ -34,8 +169,11 @@ pub struct BackupSender {
     bytes_sent: Arc<AtomicU64>,
     bytes_total: Arc<AtomicU64>,
 
+    destination: TransferDestination,
+
     btrfs_parent: Option<std::path::PathBuf>,
     btrfs_cleanup_dirs: Vec<std::path::PathBuf>,
+    ddup_bak_exports: Arc<parking_lot::Mutex<DdupBakExports>>,
 
     sent: Vec<uuid::Uuid>,
 }
@@ -47,6 +185,7 @@ impl BackupSender {
         bytes_archived: &Arc<AtomicU64>,
         bytes_sent: &Arc<AtomicU64>,
         bytes_total: &Arc<AtomicU64>,
+        destination: TransferDestination,
     ) -> Self {
         Self {
             state: Arc::clone(state),
@@ -54,8 +193,10 @@ impl BackupSender {
             bytes_archived: Arc::clone(bytes_archived),
             bytes_sent: Arc::clone(bytes_sent),
             bytes_total: Arc::clone(bytes_total),
+            destination,
             btrfs_parent: None,
             btrfs_cleanup_dirs: Vec::new(),
+            ddup_bak_exports: Arc::default(),
             sent: Vec::new(),
         }
     }
@@ -66,6 +207,11 @@ impl BackupSender {
     }
 
     pub async fn finish(self) {
+        let exports = std::mem::take(&mut self.ddup_bak_exports.lock().tasks);
+        for export in exports {
+            export.await.ok();
+        }
+
         for dir in self.btrfs_cleanup_dirs {
             crate::server::backup::adapters::btrfs::BtrfsBackup::cleanup_send_dir(&dir).await;
         }
@@ -215,6 +361,75 @@ impl BackupSender {
                     }
                 }
             }
+            super::Backup::DdupBak(_) => {
+                let Some(hash_algorithm) = self
+                    .capabilities
+                    .and_then(|capabilities| capabilities.ddup_bak_hash_algorithm)
+                else {
+                    tracing::warn!(
+                        backup = %uuid,
+                        "destination does not accept ddup-bak backups, skipping"
+                    );
+                    return form;
+                };
+
+                let repository =
+                    match super::adapters::ddup_bak::get_repository(&self.state.config).await {
+                        Ok(repository) => repository,
+                        Err(err) => {
+                            tracing::error!(
+                                backup = %uuid,
+                                "failed to open ddup-bak repository: {err:#}"
+                            );
+                            return form;
+                        }
+                    };
+
+                if DdupBakHashAlgorithm::from(repository.hash_algorithm()) != hash_algorithm {
+                    tracing::warn!(
+                        backup = %uuid,
+                        "destination ddup-bak repository uses a different hash algorithm, skipping"
+                    );
+                    return form;
+                }
+
+                if let Ok(path) = repository.archive_path(&uuid.to_string())
+                    && let Ok(metadata) = tokio::fs::metadata(path).await
+                {
+                    self.bytes_total
+                        .fetch_add(metadata.len(), Ordering::Relaxed);
+                }
+
+                let open = self.destination.clone().open_ddup_bak_export(
+                    repository,
+                    uuid,
+                    Arc::clone(&self.ddup_bak_exports),
+                );
+                let stream = futures::stream::once(async move {
+                    open.await
+                        .map(|reader| {
+                            tokio_util::io::ReaderStream::with_capacity(
+                                reader,
+                                crate::TRANSFER_BUFFER_SIZE,
+                            )
+                        })
+                        .map_err(|err| {
+                            tracing::error!(
+                                backup = %uuid,
+                                "failed to open ddup-bak backup for transfer: {err:#}"
+                            );
+                            std::io::Error::other(err.to_string())
+                        })
+                })
+                .try_flatten();
+
+                TransferPart {
+                    reader: Box::pin(tokio_util::io::StreamReader::new(stream)),
+                    file_name: format!("{uuid}.ddup"),
+                    content_type: "backup/ddup-bak",
+                    ignore: None,
+                }
+            }
             _ => {
                 tracing::warn!(
                     backup = %uuid,
@@ -294,6 +509,7 @@ pub struct BackupReceiver {
     state: crate::routes::State,
     listener: AbortListener,
     allowed: HashSet<uuid::Uuid>,
+    database: HashSet<uuid::Uuid>,
 
     received: ReceivedBackups,
     checksum: Option<String>,
@@ -305,11 +521,13 @@ impl BackupReceiver {
         state: crate::routes::State,
         listener: AbortListener,
         allowed: HashSet<uuid::Uuid>,
+        database: HashSet<uuid::Uuid>,
     ) -> Self {
         Self {
             state,
             listener,
             allowed,
+            database,
             received: ReceivedBackups::default(),
             checksum: None,
         }
@@ -670,6 +888,82 @@ impl BackupReceiver {
                     }
                     std::fs::remove_dir_all(&backup_path).ok();
                 }
+            }
+            Some("backup/ddup-bak") => {
+                use crate::server::backup::adapters::ddup_bak::{DdupBakBackup, get_repository};
+
+                let repository = match runtime.block_on(get_repository(&self.state.config)) {
+                    Ok(repository) => repository,
+                    Err(err) => {
+                        tracing::error!("failed to open ddup-bak repository: {err:#?}");
+                        return Ok(());
+                    }
+                };
+
+                let reader =
+                    tokio_util::io::StreamReader::new(field.into_stream().map_err(|err| {
+                        std::io::Error::other(format!("failed to read multipart field: {err}"))
+                    }));
+                let reader = tokio_util::io::SyncIoBridge::new(reader);
+                let reader = AbortReader::new(reader, self.listener.clone());
+                let reader = LimitedReader::new_with_bytes_per_second(
+                    reader,
+                    self.state
+                        .config
+                        .load()
+                        .system
+                        .transfers
+                        .download_limit
+                        .as_bytes(),
+                );
+                let reader = HashReader::new_with_hasher(reader, sha2::Sha256::new());
+                let mut reader = std::io::BufReader::with_capacity(crate::BUFFER_SIZE, reader);
+
+                if let Err(err) = std::io::BufRead::fill_buf(&mut reader) {
+                    tracing::error!("failed to read ddup-bak backup {uuid}: {err:#?}");
+                    return Ok(());
+                }
+
+                let listener = self.listener.clone();
+                if let Err(err) = repository.import_archive(
+                    &uuid.to_string(),
+                    &mut reader,
+                    Some(Arc::new(move || listener.is_aborted())),
+                ) {
+                    tracing::error!("failed to import ddup-bak backup {uuid}: {err:#?}");
+                    return Ok(());
+                }
+
+                let archive_checksum = match repository
+                    .archive_path(&uuid.to_string())
+                    .map_err(anyhow::Error::from)
+                    .and_then(|path| runtime.block_on(DdupBakBackup::archive_checksum(&path)))
+                {
+                    Ok(checksum) => checksum,
+                    Err(err) => {
+                        tracing::error!(
+                            "failed to checksum imported ddup-bak backup {uuid}: {err:#?}"
+                        );
+                        return Ok(());
+                    }
+                };
+
+                let is_dump = self.database.contains(&uuid);
+
+                self.received.uuids.push(uuid);
+                self.received.migrations.insert(
+                    uuid,
+                    BackupMigration {
+                        checksum: archive_checksum,
+                        checksum_type: "ddup-sha256".into(),
+                        browsable: !is_dump,
+                        streaming: !is_dump,
+                        adapter: crate::server::backup::adapters::BackupAdapter::DdupBak,
+                    },
+                );
+                self.checksum = Some(hex::encode(reader.into_inner().finish()));
+
+                tracing::debug!("ddup-bak backup {uuid} received successfully");
             }
             _ => {
                 tracing::warn!(
