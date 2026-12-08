@@ -155,6 +155,13 @@ impl crate::server::configuration::ServerConfiguration {
                 "/tmp:rw,exec,nosuid,size={}M",
                 config.load().docker.tmpfs_size.as_mib()
             ),
+            "--tmpfs".to_string(),
+            format!(
+                "{}/{}:{}",
+                crate::server::configuration::CONTAINER_ROOT,
+                crate::server::filesystem::trash::TRASH_DIRECTORY,
+                super::docker::TRASH_TMPFS_OPTIONS
+            ),
         ]);
         match config.load().docker.shm_size.as_bytes() {
             0 => {}
@@ -930,6 +937,7 @@ impl WslcExecutor {
         script_file: &str,
         extra_environment: &[String],
         interactive: bool,
+        mask_trash: bool,
     ) -> Vec<String> {
         let server_config = server.configuration.read().await;
 
@@ -965,6 +973,16 @@ impl WslcExecutor {
                 self.app_config.load().docker.tmpfs_size.as_mib()
             ),
         ]);
+        if mask_trash {
+            args.extend([
+                "--tmpfs".to_string(),
+                format!(
+                    "/mnt/server/{}:{}",
+                    crate::server::filesystem::trash::TRASH_DIRECTORY,
+                    super::docker::TRASH_TMPFS_OPTIONS
+                ),
+            ]);
+        }
         push_labels(&mut args, &self.app_config, container_type);
 
         let mut environment = server_config.environment(&self.app_config);
@@ -1158,7 +1176,7 @@ impl super::ServerExecutor for WslcExecutor {
             )
         })?;
 
-        server.filesystem.ensure_trash_directory().await;
+        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
 
         let container_name = format!("{}_installer", server.uuid);
         let args = self
@@ -1182,6 +1200,7 @@ impl super::ServerExecutor for WslcExecutor {
                     ),
                 ],
                 true,
+                mask_trash,
             )
             .await;
         self.create(args).await?;
@@ -1252,7 +1271,7 @@ impl super::ServerExecutor for WslcExecutor {
             ));
         }
 
-        server.filesystem.ensure_trash_directory().await;
+        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
 
         let container_name = format!("{}_script_runner_{suffix}", server.uuid);
         let args = self
@@ -1267,6 +1286,7 @@ impl super::ServerExecutor for WslcExecutor {
                 "script.sh",
                 &[],
                 false,
+                mask_trash,
             )
             .await;
         if let Err(err) = self.create(args).await {

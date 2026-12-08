@@ -285,7 +285,7 @@ impl TrashManager {
         }
     }
 
-    async fn is_empty(&self) -> bool {
+    pub async fn is_empty(&self) -> bool {
         self.entries.read().await.is_empty()
     }
 

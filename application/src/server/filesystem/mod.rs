@@ -493,6 +493,21 @@ impl Filesystem {
         }
     }
 
+    /// Removes the trash directory when it holds nothing, so install scripts checking for an
+    /// empty root see one. Returns whether the directory remains and must be masked.
+    pub async fn prepare_trash_for_installer(&self) -> bool {
+        if self.trash.is_empty().await {
+            match self.async_remove_dir(trash::TRASH_DIRECTORY).await {
+                Ok(()) => return false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => {}
+            }
+        }
+
+        self.ensure_trash_directory().await;
+        true
+    }
+
     #[inline]
     pub fn get_logical_cached_size(&self) -> u64 {
         self.disk_usage_cached_logical.load(Ordering::Relaxed)

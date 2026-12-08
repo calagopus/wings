@@ -822,7 +822,7 @@ impl crate::server::configuration::ServerConfiguration {
 }
 
 /// An empty read-only mount hiding the host-side trash directory from the container.
-const TRASH_TMPFS_OPTIONS: &str = "ro,nosuid,nodev,noexec,size=4k";
+pub const TRASH_TMPFS_OPTIONS: &str = "ro,nosuid,nodev,noexec,size=4k";
 
 const TRANSIENT_JSON_ATTEMPTS: u32 = 4;
 const TRANSIENT_JSON_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
@@ -1089,6 +1089,7 @@ impl DockerExecutor {
         staging_dir: &std::path::Path,
         staging_target: &str,
         security_opt: Vec<String>,
+        mask_trash: bool,
     ) -> bollard::plugin::HostConfig {
         let config = self.app_config.load();
         let (mounts, binds) = split_binds(
@@ -1131,19 +1132,23 @@ impl DockerExecutor {
             network_mode: Some(config.docker.network.mode.clone()),
             dns: Some(config.docker.network.dns.clone()),
             dns_options: Some(config.docker.network.dns_options.clone()),
-            tmpfs: Some(HashMap::from([
-                (
+            tmpfs: Some({
+                let mut tmpfs = HashMap::from([(
                     "/tmp".to_string(),
                     format!("rw,exec,nosuid,size={}M", config.docker.tmpfs_size.as_mib()),
-                ),
-                (
-                    format!(
-                        "/mnt/server/{}",
-                        crate::server::filesystem::trash::TRASH_DIRECTORY
-                    ),
-                    TRASH_TMPFS_OPTIONS.to_string(),
-                ),
-            ])),
+                )]);
+                if mask_trash {
+                    tmpfs.insert(
+                        format!(
+                            "/mnt/server/{}",
+                            crate::server::filesystem::trash::TRASH_DIRECTORY
+                        ),
+                        TRASH_TMPFS_OPTIONS.to_string(),
+                    );
+                }
+
+                tmpfs
+            }),
             log_config: Some(bollard::plugin::HostConfigLogConfig {
                 typ: Some(config.docker.log_config.r#type.clone()),
                 config: Some(
@@ -3236,7 +3241,7 @@ impl super::ServerExecutor for DockerExecutor {
             )
         })?;
 
-        server.filesystem.ensure_trash_directory().await;
+        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
 
         let bollard_config = bollard::plugin::ContainerCreateBody {
             host_config: Some(self.installer_host_config(
@@ -3245,6 +3250,7 @@ impl super::ServerExecutor for DockerExecutor {
                 &tmp_dir,
                 "/mnt/install",
                 security_opt,
+                mask_trash,
             )),
             cmd: Some(vec![
                 script.entrypoint.to_string(),
@@ -3423,7 +3429,7 @@ impl super::ServerExecutor for DockerExecutor {
             ));
         }
 
-        server.filesystem.ensure_trash_directory().await;
+        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
 
         let bollard_config = bollard::plugin::ContainerCreateBody {
             host_config: Some(self.installer_host_config(
@@ -3432,6 +3438,7 @@ impl super::ServerExecutor for DockerExecutor {
                 &script_dir,
                 "/mnt/script",
                 security_opt,
+                mask_trash,
             )),
             cmd: Some(vec![
                 script.entrypoint.to_string(),
