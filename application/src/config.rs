@@ -751,6 +751,9 @@ fn tundra_image() -> String {
 fn tundra_source_image() -> String {
     "calagopus/tundra:latest".to_string()
 }
+fn tundra_bind_address() -> std::net::IpAddr {
+    std::net::Ipv4Addr::UNSPECIFIED.into()
+}
 fn tundra_metrics_port() -> u16 {
     7101
 }
@@ -1608,6 +1611,10 @@ nestify::nest! {
             pub image: String,
             #[serde(default = "tundra_source_image")]
             pub source_image: String,
+            /// Local IP for the QUIC listener. The panel supplies the tunnel port.
+            #[serde(default = "tundra_bind_address")]
+            #[schema(value_type = String)]
+            pub bind_address: std::net::IpAddr,
             #[serde(default = "tundra_metrics_port")]
             pub metrics_port: u16,
         },
@@ -1771,6 +1778,7 @@ pub const FORBIDDEN_PATHS: &[&str] = &[
     "tundra.binary",
     "tundra.image",
     "tundra.source_image",
+    "tundra.bind_address",
     "allowed_mounts",
     "allowed_devices",
     "ignore_panel_config_updates",
@@ -2878,6 +2886,22 @@ mod tests {
     }
 
     // FORBIDDEN_PATHS
+    #[test]
+    fn tundra_bind_address_defaults_to_ipv4_and_stays_local() {
+        assert_eq!(
+            from_yaml("{}").tundra.bind_address,
+            std::net::Ipv4Addr::UNSPECIFIED
+        );
+
+        let config = from_yaml("tundra:\n  bind_address: '::'\n");
+        assert_eq!(config.tundra.bind_address, std::net::Ipv6Addr::UNSPECIFIED);
+
+        let mut patch =
+            serde_json::json!({ "tundra": { "bind_address": "0.0.0.0", "enabled": true } });
+        crate::utils::strip_paths(&mut patch, FORBIDDEN_PATHS);
+        assert_eq!(patch, serde_json::json!({ "tundra": { "enabled": true } }));
+    }
+
     #[test]
     fn restic_environment_cannot_be_changed_by_panel_patches_but_retry_lock_seconds_can() {
         let config = from_yaml(

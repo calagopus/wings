@@ -185,7 +185,7 @@ async fn extract_binary(
 
 fn render_config(
     manager: &TundraManager,
-    tunnel_port: u16,
+    tunnel_bind: std::net::SocketAddr,
     metrics_port: u16,
     hosts_path: &Path,
 ) -> Result<String, anyhow::Error> {
@@ -194,7 +194,7 @@ fn render_config(
             "url": format!("unix://{}", manager.socket_path().display()),
             "token": manager.daemon_token(),
         },
-        "tunnel_bind": format!("0.0.0.0:{tunnel_port}"),
+        "tunnel_bind": tunnel_bind.to_string(),
         "metrics_bind": format!("127.0.0.1:{metrics_port}"),
         "data_dir": manager.data_dir.join("node"),
         "hosts_path": hosts_path,
@@ -506,6 +506,7 @@ pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow
 
     let source = config.tundra.binary.as_path(&config);
     let source_image = config.tundra.source_image.clone();
+    let tunnel_bind = std::net::SocketAddr::new(config.tundra.bind_address, own.tunnel_port);
     let metrics_port = config.tundra.metrics_port;
     let hosts_path = config
         .system
@@ -544,7 +545,7 @@ pub async fn ensure(state: &State, manager: &TundraManager) -> Result<(), anyhow
         }
     }
 
-    let rendered = render_config(manager, own.tunnel_port, metrics_port, &hosts_path)?;
+    let rendered = render_config(manager, tunnel_bind, metrics_port, &hosts_path)?;
     let path = config_path(manager);
     let binary = binary_path(manager);
     let guard = std::sync::Arc::clone(&manager.filesystem)
