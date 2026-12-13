@@ -290,4 +290,59 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn apply_sftp_post_quantum_kex_and_key_algorithms() {
+        let mut config = default_config();
+        let result = apply(
+            &mut config,
+            vars(&[
+                ("CALAGOPUS_SYSTEM_SFTP_POST_QUANTUM_KEX", "required"),
+                (
+                    "CALAGOPUS_SYSTEM_SFTP_KEY_ALGORITHMS",
+                    "[ssh-mldsa87-p384, ssh-ed25519]",
+                ),
+            ]),
+        );
+
+        assert_eq!(result.applied.len(), 2);
+        assert!(result.unknown.is_empty());
+
+        let parsed: crate::config::InnerConfig =
+            serde_json::from_value(config).expect("overridden config should deserialize");
+        assert_eq!(
+            parsed.system.sftp.post_quantum_kex,
+            crate::ssh::SftpPostQuantumKexMode::Required
+        );
+        assert_eq!(
+            parsed.system.sftp.key_algorithms,
+            vec![
+                crate::ssh::SftpHostKeyAlgorithm::MlDsa87P384,
+                crate::ssh::SftpHostKeyAlgorithm::Ed25519,
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_legacy_sftp_key_algorithm_is_reported_unknown() {
+        let mut config = default_config();
+        let result = apply(
+            &mut config,
+            vars(&[("CALAGOPUS_SYSTEM_SFTP_KEY_ALGORITHM", "ssh-rsa")]),
+        );
+
+        assert!(result.applied.is_empty());
+        assert_eq!(result.unknown, vec!["CALAGOPUS_SYSTEM_SFTP_KEY_ALGORITHM"]);
+
+        let parsed: crate::config::InnerConfig =
+            serde_json::from_value(config).expect("config should remain valid");
+        assert_eq!(parsed.system.sftp.key_algorithm, None);
+        assert_eq!(
+            parsed.system.sftp.key_algorithms,
+            vec![
+                crate::ssh::SftpHostKeyAlgorithm::MlDsa44Ed25519,
+                crate::ssh::SftpHostKeyAlgorithm::Ed25519,
+            ]
+        );
+    }
 }

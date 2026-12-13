@@ -113,10 +113,19 @@ impl crate::commands::CliCommand<DiagnosticsArgs> for DiagnosticsCommand {
                     "sftp read-only",
                     &format!("{}", config.system.sftp.read_only),
                 )?;
+                let sftp_key_algorithms = config
+                    .system
+                    .sftp
+                    .key_algorithms
+                    .iter()
+                    .map(|alg| alg.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write_line(&mut output, "sftp key algorithms", &sftp_key_algorithms)?;
                 write_line(
                     &mut output,
-                    "sftp key algorithm",
-                    &config.system.sftp.key_algorithm,
+                    "sftp pq kex",
+                    config.system.sftp.post_quantum_kex.as_str(),
                 )?;
                 write_line(
                     &mut output,

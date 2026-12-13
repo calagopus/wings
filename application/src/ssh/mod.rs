@@ -7,12 +7,16 @@ use std::{
 
 mod auth;
 mod cli;
+mod config;
 mod exec;
 mod limiter;
 mod sftp;
 mod shell;
 
 pub use auth::auth_methods;
+pub use config::{
+    SftpHostKeyAlgorithm, SftpPostQuantumKexMode, build_server_config, load_or_generate_host_keys,
+};
 
 pub struct Server {
     ratelimiter: Arc<limiter::SshLimiter>,

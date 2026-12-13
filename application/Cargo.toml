@@ -28,7 +28,7 @@ colored = "3.0.0"
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 nestify = "0.3.3"
 rayon = "1.10.0"
-serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize", "serialize"] }
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize", "serialize"] }
 serde_default = "0.2.0"
 tokio-util = { version = "0.7.15", features = ["io-util"] }
 uuid = { workspace = true }
@@ -46,7 +46,7 @@ bytes = { workspace = true }
 ignore = "0.4.23"
 sha1 = "0.11.0"
 futures = { workspace = true }
-russh = "0.66.0"
+russh = { version = "0.66.0", features = ["kex-sntrup"] }
 russh-sftp = "4.0.0"
 md5 = "0.8.0"
 human_bytes = "0.4.3"

@@ -307,8 +307,11 @@ fn system_sftp_bind_address() -> std::net::IpAddr {
 fn system_sftp_bind_port() -> u16 {
     2022
 }
-fn system_sftp_key_algorithm() -> String {
-    "ssh-ed25519".to_string()
+fn system_sftp_key_algorithms() -> Vec<crate::ssh::SftpHostKeyAlgorithm> {
+    vec![
+        crate::ssh::SftpHostKeyAlgorithm::MlDsa44Ed25519,
+        crate::ssh::SftpHostKeyAlgorithm::Ed25519,
+    ]
 }
 fn system_sftp_directory_entry_limit() -> u64 {
     20000
@@ -1053,8 +1056,14 @@ nestify::nest! {
 
                 #[serde(default)]
                 pub read_only: bool,
-                #[serde(default = "system_sftp_key_algorithm")]
-                pub key_algorithm: String,
+                #[serde(default = "system_sftp_key_algorithms")]
+                pub key_algorithms: Vec<crate::ssh::SftpHostKeyAlgorithm>,
+                /// replaced by `key_algorithms`, only read to migrate older configs
+                #[serde(default, skip_serializing)]
+                #[schema(ignore)]
+                pub key_algorithm: Option<String>,
+                #[serde(default)]
+                pub post_quantum_kex: crate::ssh::SftpPostQuantumKexMode,
                 #[serde(default)]
                 pub disable_password_auth: bool,
                 #[serde(default = "system_sftp_directory_entry_limit")]
@@ -1644,6 +1653,27 @@ nestify::nest! {
     }
 }
 
+impl SystemSftp {
+    pub fn validate(&self) -> Result<(), anyhow::Error> {
+        if self.key_algorithms.is_empty() {
+            return Err(anyhow::anyhow!(
+                "system.sftp.key_algorithms must contain at least one host key algorithm"
+            ));
+        }
+
+        let mut seen = HashSet::new();
+        for alg in &self.key_algorithms {
+            if !seen.insert(*alg) {
+                return Err(anyhow::anyhow!(
+                    "system.sftp.key_algorithms contains {alg} more than once"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
 impl SystemCrashHistory {
     pub fn validate(&self) -> Result<(), anyhow::Error> {
         let max = crate::server::crash_history::MAX_RECORD_SIZE;
@@ -1810,6 +1840,7 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
 const LEGACY_LIMITS_WARNING: &str = "migrated api.server_remote_download_limit to limits.server_concurrent_pulls, the old key is no longer used";
 const LEGACY_BANDWIDTH_WARNING: &str =
     "migrated docker.bandwidth.enabled to docker.bandwidth.backend, the old key is no longer used";
+const LEGACY_SFTP_KEY_ALGORITHM_WARNING: &str = "migrated system.sftp.key_algorithm to system.sftp.key_algorithms, the old key is no longer used";
 
 fn log_filter(debug: bool) -> Targets {
     let crate_level = if debug {
@@ -1875,6 +1906,8 @@ impl Config {
         let migrated_tmp_directory = Self::migrate_tmp_directory(&mut inner);
         let migrated_legacy_limits = Self::migrate_legacy_limits(&mut inner);
         let migrated_legacy_bandwidth = Self::migrate_legacy_bandwidth(&mut inner);
+        let migrated_legacy_sftp_key_algorithm =
+            Self::migrate_legacy_sftp_key_algorithm(&mut inner)?;
         let migrated_offset_timezone = Self::migrate_offset_timezone(&mut inner);
         let (mut inner, env_overrides) = crate::env_overrides::apply_to_config(inner)?;
 
@@ -1950,6 +1983,9 @@ impl Config {
         if migrated_legacy_bandwidth {
             tracing::warn!("{LEGACY_BANDWIDTH_WARNING}");
         }
+        if migrated_legacy_sftp_key_algorithm {
+            tracing::warn!("{LEGACY_SFTP_KEY_ALGORITHM_WARNING}");
+        }
         if let Some((old, new)) = migrated_offset_timezone {
             tracing::warn!(
                 "replaced the bare offset {old} in system.timezone with {new}, bare offsets are not valid timezones so schedules and containers ran on UTC until now"
@@ -2013,6 +2049,9 @@ impl Config {
         if Self::migrate_legacy_bandwidth(&mut new) {
             tracing::warn!("{LEGACY_BANDWIDTH_WARNING}");
         }
+        if Self::migrate_legacy_sftp_key_algorithm(&mut new)? {
+            tracing::warn!("{LEGACY_SFTP_KEY_ALGORITHM_WARNING}");
+        }
         if let Some((old, new)) = Self::migrate_offset_timezone(&mut new) {
             tracing::warn!(
                 "replaced the bare offset {old} in system.timezone with {new}, bare offsets are not valid timezones"
@@ -2022,12 +2061,22 @@ impl Config {
         Self::validate_inner(&new)?;
         Self::save_to(&self.path, &new)?;
 
-        let old_debug = self.load().debug;
+        let old = self.load();
+        let old_debug = old.debug;
         let new_debug = new.debug;
-        let old_concurrency = self.load().system.disk_check_concurrency;
+        let old_concurrency = old.system.disk_check_concurrency;
         let new_concurrency = new.system.disk_check_concurrency;
+        let sftp_crypto_changed = old.system.sftp.key_algorithms != new.system.sftp.key_algorithms
+            || old.system.sftp.post_quantum_kex != new.system.sftp.post_quantum_kex;
+        drop(old);
 
         self.inner.store(Arc::new(new));
+
+        if sftp_crypto_changed {
+            tracing::warn!(
+                "system.sftp.key_algorithms or system.sftp.post_quantum_kex changed; restart wings to apply to the ssh server"
+            );
+        }
 
         if old_debug != new_debug {
             self.log_reload_handle
@@ -2194,6 +2243,7 @@ impl Config {
             ));
         }
 
+        cfg.system.sftp.validate()?;
         cfg.system.crash_history.validate()?;
         cfg.system.resource_history.validate()?;
 
@@ -2296,6 +2346,22 @@ impl Config {
         }
 
         true
+    }
+
+    fn migrate_legacy_sftp_key_algorithm(cfg: &mut InnerConfig) -> Result<bool, anyhow::Error> {
+        let Some(legacy) = cfg.system.sftp.key_algorithm.take() else {
+            return Ok(false);
+        };
+
+        let algorithm: crate::ssh::SftpHostKeyAlgorithm = legacy.parse().map_err(|err| {
+            anyhow::anyhow!("invalid legacy system.sftp.key_algorithm {legacy:?}: {err}")
+        })?;
+
+        if algorithm != crate::ssh::SftpHostKeyAlgorithm::Ed25519 {
+            cfg.system.sftp.key_algorithms = vec![algorithm];
+        }
+
+        Ok(true)
     }
 
     fn ensure_directories(cfg: &InnerConfig) -> std::io::Result<()> {
@@ -3111,5 +3177,133 @@ mod tests {
         assert!(history_with(&[tier(0, 0)]).is_err());
         assert!(history_with(&[tier(60, 59)]).is_err());
         assert!(history_with(&[tier(10, 0), tier(60, 0), tier(10, 100)]).is_err());
+    }
+
+    // SystemSftp
+    #[test]
+    fn sftp_defaults_and_validate_key_algorithms() {
+        let mut cfg = from_yaml("{}");
+        assert_eq!(
+            cfg.system.sftp.key_algorithms,
+            vec![
+                crate::ssh::SftpHostKeyAlgorithm::MlDsa44Ed25519,
+                crate::ssh::SftpHostKeyAlgorithm::Ed25519,
+            ]
+        );
+        assert_eq!(cfg.system.sftp.key_algorithm, None);
+        assert_eq!(
+            cfg.system.sftp.post_quantum_kex,
+            crate::ssh::SftpPostQuantumKexMode::Preferred
+        );
+        assert!(cfg.system.sftp.validate().is_ok());
+
+        cfg.system.sftp.key_algorithms = vec![];
+        assert!(cfg.system.sftp.validate().is_err());
+
+        cfg.system.sftp.key_algorithms = vec![
+            crate::ssh::SftpHostKeyAlgorithm::Ed25519,
+            crate::ssh::SftpHostKeyAlgorithm::MlDsa44Ed25519,
+            crate::ssh::SftpHostKeyAlgorithm::Ed25519,
+        ];
+        assert!(cfg.system.sftp.validate().is_err());
+
+        cfg.system.sftp.key_algorithms = vec![
+            crate::ssh::SftpHostKeyAlgorithm::MlDsa87P384,
+            crate::ssh::SftpHostKeyAlgorithm::EcdsaSha2NistP384,
+            crate::ssh::SftpHostKeyAlgorithm::Rsa,
+        ];
+        assert!(cfg.system.sftp.validate().is_ok());
+    }
+
+    // migrate_legacy_sftp_key_algorithm
+    #[test]
+    fn migrate_legacy_sftp_key_algorithm_none_is_noop() {
+        let mut cfg = from_yaml("{}");
+        let original = cfg.system.sftp.key_algorithms.clone();
+
+        assert!(
+            !Config::migrate_legacy_sftp_key_algorithm(&mut cfg)
+                .expect("migration without legacy field should succeed")
+        );
+        assert_eq!(cfg.system.sftp.key_algorithms, original);
+        assert_eq!(cfg.system.sftp.key_algorithm, None);
+    }
+
+    #[test]
+    fn migrate_legacy_sftp_key_algorithm_ed25519_preserves_key_algorithms() {
+        let mut default_cfg = from_yaml("system:\n  sftp:\n    key_algorithm: ssh-ed25519\n");
+        assert!(
+            Config::migrate_legacy_sftp_key_algorithm(&mut default_cfg)
+                .expect("legacy ssh-ed25519 should migrate")
+        );
+        assert_eq!(default_cfg.system.sftp.key_algorithm, None);
+        assert_eq!(
+            default_cfg.system.sftp.key_algorithms,
+            vec![
+                crate::ssh::SftpHostKeyAlgorithm::MlDsa44Ed25519,
+                crate::ssh::SftpHostKeyAlgorithm::Ed25519,
+            ]
+        );
+        assert!(
+            !Config::migrate_legacy_sftp_key_algorithm(&mut default_cfg)
+                .expect("second migration should be idempotent")
+        );
+
+        let mut explicit_cfg = from_yaml(
+            "system:\n  sftp:\n    key_algorithm: ssh-ed25519\n    key_algorithms:\n      - ecdsa-sha2-nistp256\n",
+        );
+        assert!(
+            Config::migrate_legacy_sftp_key_algorithm(&mut explicit_cfg)
+                .expect("legacy ssh-ed25519 with explicit key_algorithms should migrate")
+        );
+        assert_eq!(explicit_cfg.system.sftp.key_algorithm, None);
+        assert_eq!(
+            explicit_cfg.system.sftp.key_algorithms,
+            vec![crate::ssh::SftpHostKeyAlgorithm::EcdsaSha2NistP256]
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_sftp_key_algorithm_non_ed25519_overwrites_and_omits_legacy_field() {
+        let mut cfg = from_yaml(
+            "system:\n  sftp:\n    key_algorithm: ssh-rsa\n    key_algorithms:\n      - ssh-ed25519\n",
+        );
+
+        let before_yaml = serde_saphyr::to_string(&cfg).expect("serialize before migration");
+        assert!(
+            !before_yaml
+                .lines()
+                .any(|line| line.trim_start().starts_with("key_algorithm:"))
+        );
+
+        assert!(
+            Config::migrate_legacy_sftp_key_algorithm(&mut cfg)
+                .expect("legacy ssh-rsa should migrate")
+        );
+        assert_eq!(cfg.system.sftp.key_algorithm, None);
+        assert_eq!(
+            cfg.system.sftp.key_algorithms,
+            vec![crate::ssh::SftpHostKeyAlgorithm::Rsa]
+        );
+        assert!(
+            !Config::migrate_legacy_sftp_key_algorithm(&mut cfg)
+                .expect("second migration should be idempotent")
+        );
+
+        let after_yaml = serde_saphyr::to_string(&cfg).expect("serialize after migration");
+        assert!(
+            !after_yaml
+                .lines()
+                .any(|line| line.trim_start().starts_with("key_algorithm:"))
+        );
+        assert!(after_yaml.contains("ssh-rsa"));
+    }
+
+    #[test]
+    fn migrate_legacy_sftp_key_algorithm_rejects_invalid_values() {
+        for invalid in ["rsa-sha2-256", "unknown-algo"] {
+            let mut cfg = from_yaml(&format!("system:\n  sftp:\n    key_algorithm: {invalid}\n"));
+            assert!(Config::migrate_legacy_sftp_key_algorithm(&mut cfg).is_err());
+        }
     }
 }

@@ -19,7 +19,6 @@ use std::{
     },
     time::Instant,
 };
-use tokio::io::AsyncWriteExt;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
 use utoipa_axum::router::OpenApiRouter;
 
@@ -793,140 +792,21 @@ async fn main_rt() {
                 let mut server = crate::ssh::Server::new(Arc::clone(&state));
 
                 let cfg = state.config.load();
-                let key_file = cfg
-                    .system
-                    .data_directory
-                    .as_path(&cfg)
-                    .join(".sftp")
-                    .join(format!(
-                        "id_{}",
-                        state
-                            .config
-                            .load()
-                            .system
-                            .sftp
-                            .key_algorithm
-                            .replace("-", "_")
-                    ));
+                let key_dir = cfg.system.data_directory.as_path(&cfg).join(".sftp");
+                let keys = match crate::ssh::load_or_generate_host_keys(
+                    &key_dir,
+                    &cfg.system.sftp.key_algorithms,
+                )
+                .await
+                {
+                    Ok(keys) => keys,
+                    Err(err) => exit_error!("failed to initialize sftp host keys: {:#}", err),
+                };
+
+                let config = crate::ssh::build_server_config(&cfg, keys);
+                let address =
+                    SocketAddr::from((cfg.system.sftp.bind_address, cfg.system.sftp.bind_port));
                 drop(cfg);
-
-                let key = match tokio::fs::read(&key_file)
-                    .await
-                    .map(russh::keys::PrivateKey::from_openssh)
-                {
-                    Ok(Ok(key)) => {
-                        tracing::info!(
-                            algorithm = %key.algorithm().to_string(),
-                            fingerprint = %key.fingerprint(Default::default()),
-                            "loaded existing sftp host key"
-                        );
-
-                        key
-                    }
-                    _ => {
-                        tracing::info!(
-                            algorithm = %state.config.load().system.sftp.key_algorithm,
-                            "generating new sftp host key"
-                        );
-
-                        let algorithm = match state.config.load().system.sftp.key_algorithm.parse()
-                        {
-                            Ok(alg) => alg,
-                            Err(_) => exit_error!("invalid sftp host key algorithm configured"),
-                        };
-
-                        let key = match tokio::task::spawn_blocking(move || {
-                            russh::keys::PrivateKey::random(
-                                &mut rand::rngs::ThreadRng::default(),
-                                algorithm,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(key)) => key,
-                            Ok(Err(err)) => {
-                                exit_error!("failed to generate sftp host key: {:?}", err)
-                            }
-                            Err(err) => exit_error!("failed to generate sftp host key: {:?}", err),
-                        };
-
-                        if let Some(parent) = key_file.parent()
-                            && let Err(err) = tokio::fs::create_dir_all(parent).await
-                        {
-                            exit_error!("failed to create sftp host key directory: {:?}", err);
-                        }
-                        let mut options = tokio::fs::OpenOptions::new();
-                        options.create(true).write(true).truncate(true);
-                        #[cfg(unix)]
-                        options.mode(0o600);
-                        let written = match options.open(&key_file).await {
-                            Ok(mut file) => {
-                                file.write_all(
-                                    key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
-                                        .expect("failed to convert sftp host key to OpenSSH format")
-                                        .as_bytes(),
-                                )
-                                .await
-                            }
-                            Err(err) => Err(err),
-                        };
-                        if let Err(err) = written {
-                            exit_error!("failed to write sftp host key: {:?}", err);
-                        }
-
-                        tracing::info!(
-                            algorithm = %key.algorithm().to_string(),
-                            fingerprint = %key.fingerprint(Default::default()),
-                            "new sftp host key generated"
-                        );
-
-                        key
-                    }
-                };
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-
-                    if let Err(err) = tokio::fs::set_permissions(
-                        &key_file,
-                        std::fs::Permissions::from_mode(0o600),
-                    )
-                    .await
-                    {
-                        tracing::warn!("failed to restrict sftp host key permissions: {}", err);
-                    }
-                }
-
-                let config = russh::server::Config {
-                    server_id: russh::SshId::Standard("SSH-2.0-Calagopus-Wings".into()),
-                    auth_rejection_time: std::time::Duration::from_secs(0),
-                    auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
-                    maximum_packet_size: 32 * 1024,
-                    keepalive_interval: Some(std::time::Duration::from_secs(60)),
-                    max_auth_attempts: 6,
-                    methods: crate::ssh::auth_methods(&state.config.load()),
-                    channel_buffer_size: 1024,
-                    event_buffer_size: 1024,
-                    keys: vec![key],
-                    nodelay: true,
-                    preferred: russh::Preferred {
-                        cipher: std::borrow::Cow::Borrowed(&[
-                            russh::cipher::AES_256_GCM,
-                            russh::cipher::AES_128_GCM,
-                            russh::cipher::AES_256_CTR,
-                            russh::cipher::AES_192_CTR,
-                            russh::cipher::AES_128_CTR,
-                        ]),
-                        ..russh::Preferred::DEFAULT
-                    },
-                    ..Default::default()
-                };
-
-                let address = SocketAddr::from((
-                    state.config.load().system.sftp.bind_address,
-                    state.config.load().system.sftp.bind_port,
-                ));
 
                 tracing::info!(
                     "ssh server listening on {} (app@{}, {}ms)",
