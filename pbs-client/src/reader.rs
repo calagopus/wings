@@ -1,4 +1,12 @@
-use super::{config::PbsConfig, datablob, error::PbsError, h2::H2Transport, writer::ARCHIVE_NAME};
+use super::{
+    config::PbsConfig,
+    crypt::CryptConfig,
+    datablob,
+    error::PbsError,
+    h2::H2Transport,
+    manifest::{BackupManifest, MANIFEST_BLOB_NAME},
+    writer::ARCHIVE_NAME,
+};
 use futures::StreamExt;
 use std::sync::{
     Arc,
@@ -11,6 +19,7 @@ const DYNAMIC_INDEX_ENTRY_SIZE: usize = 40;
 
 pub struct PbsBackupReader {
     transport: H2Transport,
+    crypt: Option<Arc<CryptConfig>>,
 }
 
 impl PbsBackupReader {
@@ -26,7 +35,10 @@ impl PbsBackupReader {
             &super::h2::snapshot_query(config, backup_id, backup_time),
         )
         .await?;
-        Ok(Self { transport })
+        Ok(Self {
+            transport,
+            crypt: config.crypt_config.clone(),
+        })
     }
 
     pub async fn download_file(&mut self, file_name: &str) -> Result<Vec<u8>, PbsError> {
@@ -35,14 +47,28 @@ impl PbsBackupReader {
             .await
     }
 
+    pub async fn download_blob(&mut self, file_name: &str) -> Result<Vec<u8>, PbsError> {
+        let raw = self.download_file(file_name).await?;
+        datablob::decode_blob(&raw, self.crypt.as_deref())
+    }
+
+    pub async fn download_manifest(&mut self) -> Result<serde_json::Value, PbsError> {
+        let raw = self.download_file(MANIFEST_BLOB_NAME).await?;
+        BackupManifest::parse(&datablob::decode_blob(&raw, None)?, self.crypt.as_deref())
+    }
+
     pub async fn download_chunk_plaintext(&self, digest: &[u8; 32]) -> Result<Vec<u8>, PbsError> {
         let encoded = self
             .transport
             .download("chunk", &[("digest", hex::encode(digest))])
             .await?;
-        tokio::task::spawn_blocking(move || datablob::decode_blob(&encoded))
-            .await
-            .map_err(|err| PbsError::Transport(err.to_string().into()))?
+        let crypt = self.crypt.clone();
+        let digest = *digest;
+        tokio::task::spawn_blocking(move || {
+            datablob::decode_chunk(&encoded, &digest, crypt.as_deref())
+        })
+        .await
+        .map_err(|err| PbsError::Transport(err.to_string().into()))?
     }
 
     pub async fn archive_chunk_digests(&mut self) -> Result<Vec<[u8; 32]>, PbsError> {

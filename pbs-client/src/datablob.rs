@@ -1,10 +1,16 @@
-use super::error::PbsError;
+use super::{
+    crypt::{CryptConfig, IV_SIZE, TAG_SIZE},
+    error::PbsError,
+};
 use sha2::{Digest, Sha256};
 
 pub const UNCOMPRESSED_BLOB_MAGIC: [u8; 8] = [66, 171, 56, 7, 190, 131, 112, 161];
 pub const COMPRESSED_BLOB_MAGIC: [u8; 8] = [49, 185, 88, 66, 111, 182, 163, 127];
+pub const ENCRYPTED_BLOB_MAGIC: [u8; 8] = [123, 103, 133, 190, 34, 45, 76, 240];
+pub const ENCRYPTED_COMPRESSED_BLOB_MAGIC: [u8; 8] = [230, 89, 27, 191, 11, 191, 216, 11];
 
 const HEADER_SIZE: usize = 12;
+const ENCRYPTED_HEADER_SIZE: usize = HEADER_SIZE + IV_SIZE + TAG_SIZE;
 
 const MAX_DECODED_BLOB: usize = 256 * 1024 * 1024;
 
@@ -27,61 +33,269 @@ fn crc32(data: &[u8]) -> u32 {
     hasher.finalize()
 }
 
-pub fn encode_blob(plaintext: &[u8]) -> EncodedBlob {
-    encode_blob_with_digest(plaintext, sha256(plaintext))
-}
-
-pub fn encode_blob_with_digest(plaintext: &[u8], digest: [u8; 32]) -> EncodedBlob {
-    let compressed = zstd::bulk::compress(plaintext, 1).ok();
-    let (magic, payload): ([u8; 8], &[u8]) = match &compressed {
-        Some(compressed) if compressed.len() < plaintext.len() => {
-            (COMPRESSED_BLOB_MAGIC, compressed.as_slice())
+impl EncodedBlob {
+    pub fn digest(data: &[u8], crypt: Option<&CryptConfig>) -> [u8; 32] {
+        match crypt {
+            Some(crypt) => crypt.compute_digest(data),
+            None => sha256(data),
         }
-        _ => (UNCOMPRESSED_BLOB_MAGIC, plaintext),
-    };
+    }
 
-    let crc = crc32(payload);
+    pub fn encode(plaintext: &[u8], crypt: Option<&CryptConfig>) -> Result<Self, PbsError> {
+        Self::encode_with_digest(plaintext, Self::digest(plaintext, crypt), crypt)
+    }
 
-    let mut data = Vec::with_capacity(HEADER_SIZE + payload.len());
-    data.extend_from_slice(&magic);
-    data.extend_from_slice(&crc.to_le_bytes());
-    data.extend_from_slice(payload);
+    pub fn encode_with_digest(
+        plaintext: &[u8],
+        digest: [u8; 32],
+        crypt: Option<&CryptConfig>,
+    ) -> Result<Self, PbsError> {
+        let compressed = zstd::bulk::compress(plaintext, 1).ok();
+        let (is_compressed, payload): (bool, &[u8]) = match &compressed {
+            Some(compressed) if compressed.len() < plaintext.len() => (true, compressed.as_slice()),
+            _ => (false, plaintext),
+        };
 
-    EncodedBlob {
-        data,
-        digest,
-        plaintext_size: plaintext.len() as u64,
+        let data = match crypt {
+            Some(crypt) => {
+                let magic = if is_compressed {
+                    ENCRYPTED_COMPRESSED_BLOB_MAGIC
+                } else {
+                    ENCRYPTED_BLOB_MAGIC
+                };
+
+                let mut data = vec![0; ENCRYPTED_HEADER_SIZE];
+                data.extend_from_slice(payload);
+                let (header, ciphertext) = data.split_at_mut(ENCRYPTED_HEADER_SIZE);
+                let (iv, tag) = crypt.encrypt_in_place(ciphertext)?;
+                let crc = crc32(ciphertext);
+
+                let (magic_field, rest) = header.split_at_mut(8);
+                let (crc_field, rest) = rest.split_at_mut(4);
+                let (iv_field, tag_field) = rest.split_at_mut(IV_SIZE);
+                magic_field.copy_from_slice(&magic);
+                crc_field.copy_from_slice(&crc.to_le_bytes());
+                iv_field.copy_from_slice(&iv);
+                tag_field.copy_from_slice(&tag);
+
+                data
+            }
+            None => {
+                let magic = if is_compressed {
+                    COMPRESSED_BLOB_MAGIC
+                } else {
+                    UNCOMPRESSED_BLOB_MAGIC
+                };
+
+                let mut data = Vec::with_capacity(HEADER_SIZE + payload.len());
+                data.extend_from_slice(&magic);
+                data.extend_from_slice(&crc32(payload).to_le_bytes());
+                data.extend_from_slice(payload);
+
+                data
+            }
+        };
+
+        Ok(Self {
+            data,
+            digest,
+            plaintext_size: plaintext.len() as u64,
+        })
     }
 }
 
-pub fn decode_blob(raw: &[u8]) -> Result<Vec<u8>, PbsError> {
-    let magic = raw
-        .get(..8)
-        .ok_or_else(|| PbsError::Decode("blob shorter than header".into()))?;
-    let crc_field = raw
-        .get(8..12)
-        .ok_or_else(|| PbsError::Decode("blob shorter than header".into()))?;
-    let payload = raw
-        .get(HEADER_SIZE..)
-        .ok_or_else(|| PbsError::Decode("blob shorter than header".into()))?;
+fn decompress(payload: &[u8]) -> Result<Vec<u8>, PbsError> {
+    zstd::bulk::decompress(payload, MAX_DECODED_BLOB)
+        .map_err(|err| PbsError::Decode(compact_str::format_compact!("zstd decode: {err}")))
+}
 
-    let stored_crc = u32::from_le_bytes(
-        crc_field
-            .try_into()
-            .map_err(|_| PbsError::Decode("malformed crc field".into()))?,
-    );
-    if crc32(payload) != stored_crc {
-        return Err(PbsError::Decode("blob crc mismatch".into()));
+fn decode_blob_inner(raw: &[u8], crypt: Option<&CryptConfig>) -> Result<(Vec<u8>, bool), PbsError> {
+    let short = || PbsError::Decode("blob shorter than header".into());
+
+    let (magic, rest) = raw.split_first_chunk::<8>().ok_or_else(short)?;
+    let (crc_field, rest) = rest.split_first_chunk::<4>().ok_or_else(short)?;
+    let stored_crc = u32::from_le_bytes(*crc_field);
+
+    match *magic {
+        UNCOMPRESSED_BLOB_MAGIC | COMPRESSED_BLOB_MAGIC => {
+            if crc32(rest) != stored_crc {
+                return Err(PbsError::Decode("blob crc mismatch".into()));
+            }
+
+            let plaintext = if *magic == COMPRESSED_BLOB_MAGIC {
+                decompress(rest)?
+            } else {
+                rest.to_vec()
+            };
+
+            Ok((plaintext, false))
+        }
+        ENCRYPTED_BLOB_MAGIC | ENCRYPTED_COMPRESSED_BLOB_MAGIC => {
+            let (iv, rest) = rest.split_first_chunk::<IV_SIZE>().ok_or_else(short)?;
+            let (tag, ciphertext) = rest.split_first_chunk::<TAG_SIZE>().ok_or_else(short)?;
+            if crc32(ciphertext) != stored_crc {
+                return Err(PbsError::Decode("blob crc mismatch".into()));
+            }
+
+            let crypt = crypt.ok_or_else(|| {
+                PbsError::Crypt("data is encrypted, but no encryption key is configured".into())
+            })?;
+
+            let mut payload = ciphertext.to_vec();
+            crypt.decrypt_in_place(iv, tag, &mut payload)?;
+
+            let plaintext = if *magic == ENCRYPTED_COMPRESSED_BLOB_MAGIC {
+                decompress(&payload)?
+            } else {
+                payload
+            };
+
+            Ok((plaintext, true))
+        }
+        _ => Err(PbsError::Decode("unknown blob magic".into())),
+    }
+}
+
+pub fn decode_blob(raw: &[u8], crypt: Option<&CryptConfig>) -> Result<Vec<u8>, PbsError> {
+    decode_blob_inner(raw, crypt).map(|(plaintext, _)| plaintext)
+}
+
+pub fn decode_chunk(
+    raw: &[u8],
+    digest: &[u8; 32],
+    crypt: Option<&CryptConfig>,
+) -> Result<Vec<u8>, PbsError> {
+    let (plaintext, encrypted) = decode_blob_inner(raw, crypt)?;
+
+    let actual = if encrypted {
+        EncodedBlob::digest(&plaintext, crypt)
+    } else {
+        sha256(&plaintext)
+    };
+    if &actual != digest {
+        return Err(PbsError::Decode("chunk digest mismatch".into()));
     }
 
-    if magic == UNCOMPRESSED_BLOB_MAGIC.as_slice() {
-        Ok(payload.to_vec())
-    } else if magic == COMPRESSED_BLOB_MAGIC.as_slice() {
-        zstd::bulk::decompress(payload, MAX_DECODED_BLOB)
-            .map_err(|err| PbsError::Decode(compact_str::format_compact!("zstd decode: {err}")))
-    } else {
-        Err(PbsError::Decode(
-            "unknown or encrypted blob magic (encryption is not supported)".into(),
-        ))
+    Ok(plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(byte: u8) -> CryptConfig {
+        CryptConfig::new([byte; 32]).expect("key should load")
+    }
+
+    fn compressible() -> Vec<u8> {
+        b"wings pbs blob ".repeat(4096)
+    }
+
+    fn incompressible() -> Vec<u8> {
+        (0u32..2048)
+            .flat_map(|i| sha256(&i.to_le_bytes()))
+            .collect()
+    }
+
+    fn magic(blob: &EncodedBlob) -> &[u8] {
+        blob.data.get(..8).expect("blob should have a header")
+    }
+
+    // decode_blob
+
+    #[test]
+    fn encrypted_blobs_round_trip_with_matching_magic() {
+        let crypt = key(1);
+
+        for (plaintext, expected_magic) in [
+            (compressible(), ENCRYPTED_COMPRESSED_BLOB_MAGIC),
+            (incompressible(), ENCRYPTED_BLOB_MAGIC),
+        ] {
+            let blob = EncodedBlob::encode(&plaintext, Some(&crypt)).expect("blob should encode");
+            assert_eq!(magic(&blob), expected_magic);
+            assert_eq!(
+                decode_blob(&blob.data, Some(&crypt)).expect("blob should decode"),
+                plaintext
+            );
+        }
+    }
+
+    #[test]
+    fn plain_blobs_round_trip_with_matching_magic() {
+        for (plaintext, expected_magic) in [
+            (compressible(), COMPRESSED_BLOB_MAGIC),
+            (incompressible(), UNCOMPRESSED_BLOB_MAGIC),
+        ] {
+            let blob = EncodedBlob::encode(&plaintext, None).expect("blob should encode");
+            assert_eq!(magic(&blob), expected_magic);
+            assert_eq!(
+                decode_blob(&blob.data, None).expect("blob should decode"),
+                plaintext
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_blob_needs_the_right_key() {
+        let blob = EncodedBlob::encode(&compressible(), Some(&key(1))).expect("blob should encode");
+
+        assert!(matches!(
+            decode_blob(&blob.data, Some(&key(2))),
+            Err(PbsError::Crypt(_))
+        ));
+        assert!(matches!(
+            decode_blob(&blob.data, None),
+            Err(PbsError::Crypt(_))
+        ));
+    }
+
+    #[test]
+    fn tampered_tag_with_valid_crc_is_rejected() {
+        let crypt = key(1);
+        let mut raw = EncodedBlob::encode(&compressible(), Some(&crypt))
+            .expect("blob should encode")
+            .data;
+
+        *raw.get_mut(ENCRYPTED_HEADER_SIZE - 1).expect("tag byte") ^= 1;
+        let crc = crc32fast::hash(raw.get(ENCRYPTED_HEADER_SIZE..).expect("payload"));
+        raw.get_mut(8..12)
+            .expect("crc field")
+            .copy_from_slice(&crc.to_le_bytes());
+
+        assert!(matches!(
+            decode_blob(&raw, Some(&crypt)),
+            Err(PbsError::Crypt(_))
+        ));
+    }
+
+    // decode_chunk
+
+    #[test]
+    fn encrypted_chunk_is_verified_against_keyed_digest() {
+        let crypt = key(1);
+        let plaintext = compressible();
+        let blob = EncodedBlob::encode(&plaintext, Some(&crypt)).expect("blob should encode");
+
+        assert_eq!(blob.digest, crypt.compute_digest(&plaintext));
+        assert_ne!(blob.digest, sha256(&plaintext));
+        assert_eq!(
+            decode_chunk(&blob.data, &blob.digest, Some(&crypt)).expect("chunk should decode"),
+            plaintext
+        );
+        assert!(decode_chunk(&blob.data, &sha256(&plaintext), Some(&crypt)).is_err());
+    }
+
+    #[test]
+    fn plain_chunk_with_key_configured_uses_plain_digest() {
+        let crypt = key(1);
+        let plaintext = compressible();
+        let blob = EncodedBlob::encode(&plaintext, None).expect("blob should encode");
+
+        assert_eq!(
+            decode_chunk(&blob.data, &sha256(&plaintext), Some(&crypt))
+                .expect("chunk should decode"),
+            plaintext
+        );
+        assert!(decode_chunk(&blob.data, &crypt.compute_digest(&plaintext), Some(&crypt)).is_err());
     }
 }

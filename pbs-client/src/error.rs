@@ -26,6 +26,7 @@ pub enum PbsError {
     },
     Transport(CompactString),
     Decode(CompactString),
+    Crypt(CompactString),
 }
 
 impl std::fmt::Display for PbsError {
@@ -60,6 +61,7 @@ impl std::fmt::Display for PbsError {
             }
             PbsError::Transport(msg) => write!(f, "failed to reach PBS: {msg}"),
             PbsError::Decode(msg) => write!(f, "failed to parse PBS response: {msg}"),
+            PbsError::Crypt(msg) => write!(f, "PBS encryption error: {msg}"),
         }
     }
 }

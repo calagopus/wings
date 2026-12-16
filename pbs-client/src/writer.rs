@@ -1,14 +1,15 @@
 use super::{
     config::PbsConfig,
+    crypt::CryptConfig,
     datablob::{self, EncodedBlob},
     error::PbsError,
     h2::H2Transport,
-    manifest::{BackupManifest, FileInfo, MANIFEST_BLOB_NAME},
+    manifest::{BackupManifest, CryptMode, FileInfo, MANIFEST_BLOB_NAME},
 };
 use bytes::Bytes;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use tokio::io::AsyncRead;
 
 pub const ARCHIVE_NAME: &str = "root.pxar.didx";
@@ -50,6 +51,7 @@ pub fn index_csum(entries: &[(u64, [u8; 32])]) -> [u8; 32] {
 
 pub struct PbsBackupWriter {
     transport: H2Transport,
+    crypt: Option<Arc<CryptConfig>>,
 }
 
 impl PbsBackupWriter {
@@ -65,13 +67,32 @@ impl PbsBackupWriter {
             &super::h2::snapshot_query(config, backup_id, backup_time),
         )
         .await?;
-        Ok(Self { transport })
+        Ok(Self {
+            transport,
+            crypt: config.crypt_config.clone(),
+        })
     }
 
     pub async fn previous_archive_digests(
         &self,
         archive_name: &str,
     ) -> Result<HashSet<[u8; 32]>, PbsError> {
+        let manifest = self
+            .transport
+            .download(
+                "previous",
+                &[("archive-name", MANIFEST_BLOB_NAME.to_string())],
+            )
+            .await?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&datablob::decode_blob(&manifest, None)?)
+                .map_err(|err| PbsError::Decode(err.to_string().into()))?;
+        if BackupManifest::key_fingerprint(&manifest)?
+            != self.crypt.as_deref().map(CryptConfig::fingerprint)
+        {
+            return Ok(HashSet::new());
+        }
+
         let index = self
             .transport
             .download("previous", &[("archive-name", archive_name.to_string())])
@@ -109,23 +130,30 @@ impl PbsBackupWriter {
             .ok_or_else(|| PbsError::Decode("dynamic_index did not return a wid".into()))?;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let crypt = self.crypt.clone();
+        let crypt_mode = CryptMode::of(crypt.as_deref());
 
         let producer = async move {
+            let hash_crypt = crypt.clone();
             let mut known = known_chunks;
             let mut chunker = stream_chunker(reader);
             let stream = chunker.as_stream();
             tokio::pin!(stream);
 
             let mut messages = stream
-                .map(|chunk| async move {
-                    let chunk = chunk.map_err(|err| err.to_string())?;
+                .map(|chunk| {
+                    let crypt = hash_crypt.clone();
 
-                    tokio::task::spawn_blocking(move || {
-                        let digest = datablob::sha256(&chunk.data);
-                        (chunk, digest)
-                    })
-                    .await
-                    .map_err(|err| err.to_string())
+                    async move {
+                        let chunk = chunk.map_err(|err| err.to_string())?;
+
+                        tokio::task::spawn_blocking(move || {
+                            let digest = EncodedBlob::digest(&chunk.data, crypt.as_deref());
+                            (chunk, digest)
+                        })
+                        .await
+                        .map_err(|err| err.to_string())
+                    }
                 })
                 .buffered(compression_threads.max(1))
                 .map(move |hashed| match hashed {
@@ -139,15 +167,19 @@ impl PbsBackupWriter {
                             )))
                         } else {
                             known.insert(digest);
+                            let crypt = crypt.clone();
                             futures::future::Either::Right(async move {
                                 tokio::task::spawn_blocking(move || {
-                                    ChunkMessage::New(datablob::encode_blob_with_digest(
+                                    EncodedBlob::encode_with_digest(
                                         &chunk.data,
                                         digest,
-                                    ))
+                                        crypt.as_deref(),
+                                    )
+                                    .map(ChunkMessage::New)
+                                    .map_err(|err| err.to_string())
                                 })
                                 .await
-                                .map_err(|err| err.to_string())
+                                .map_err(|err| err.to_string())?
                             })
                         }
                     }
@@ -258,7 +290,7 @@ impl PbsBackupWriter {
             .await?;
 
         Ok(UploadedArchive {
-            file: FileInfo::new(archive_name, end_offset, &csum),
+            file: FileInfo::new(archive_name, crypt_mode, end_offset, &csum),
             size: end_offset,
         })
     }
@@ -292,7 +324,18 @@ impl PbsBackupWriter {
         file_name: &str,
         plaintext: &[u8],
     ) -> Result<FileInfo, PbsError> {
-        let blob = datablob::encode_blob(plaintext);
+        let crypt = self.crypt.clone();
+        self.upload_blob_with(file_name, plaintext, crypt.as_deref())
+            .await
+    }
+
+    async fn upload_blob_with(
+        &mut self,
+        file_name: &str,
+        plaintext: &[u8],
+        crypt: Option<&CryptConfig>,
+    ) -> Result<FileInfo, PbsError> {
+        let blob = EncodedBlob::encode(plaintext, crypt)?;
         let encoded_csum = datablob::sha256(&blob.data);
         let encoded_size = blob.data.len() as u64;
 
@@ -309,15 +352,19 @@ impl PbsBackupWriter {
             )
             .await?;
 
-        Ok(FileInfo::new(file_name, encoded_size, &encoded_csum))
+        Ok(FileInfo::new(
+            file_name,
+            CryptMode::of(crypt),
+            encoded_size,
+            &encoded_csum,
+        ))
     }
 
     pub async fn finish(&mut self, manifest: &BackupManifest) -> Result<(), PbsError> {
-        let json = manifest
-            .to_json_bytes()
-            .map_err(|err| PbsError::Decode(err.to_string().into()))?;
+        let json = manifest.to_json_bytes(self.crypt.as_deref())?;
 
-        self.upload_blob(MANIFEST_BLOB_NAME, &json).await?;
+        self.upload_blob_with(MANIFEST_BLOB_NAME, &json, None)
+            .await?;
         self.transport.post("finish", &[]).await?;
 
         Ok(())

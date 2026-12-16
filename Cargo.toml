@@ -22,6 +22,8 @@ compact_str = { version = "0.10.0", features = ["serde"] }
 url = { version = "2.5.8", features = ["serde"] }
 positioned-io = "0.3.5"
 futures = "0.3.31"
+hmac = "0.13.0"
+base64 = "0.23.0"
 
 [profile.dev.package."*"]
 opt-level = 2

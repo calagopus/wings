@@ -48,6 +48,10 @@ pub struct PbsBackupConfiguration {
     pub token_secret: String,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub encryption_key: Option<String>,
+    #[serde(default)]
+    pub encryption_password: Option<String>,
     pub backup_id_prefix: Option<String>,
     #[serde(default)]
     pub server_uuid: Option<uuid::Uuid>,
@@ -76,6 +80,21 @@ impl PbsBackupConfiguration {
             .map(str::trim)
             .filter(|fingerprint| !fingerprint.is_empty())
     }
+
+    #[inline]
+    pub fn encryption_key(&self) -> Option<&str> {
+        self.encryption_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+    }
+
+    #[inline]
+    pub fn encryption_password(&self) -> Option<&str> {
+        self.encryption_password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, ToSchema, Deserialize)]
@@ -87,6 +106,10 @@ pub struct PbsRepositoryConfiguration {
     pub token_secret: String,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub encryption_key: Option<String>,
+    #[serde(default)]
+    pub encryption_password: Option<String>,
 }
 
 impl PbsRepositoryConfiguration {
@@ -96,6 +119,21 @@ impl PbsRepositoryConfiguration {
             .as_deref()
             .map(str::trim)
             .filter(|fingerprint| !fingerprint.is_empty())
+    }
+
+    #[inline]
+    pub fn encryption_key(&self) -> Option<&str> {
+        self.encryption_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+    }
+
+    #[inline]
+    pub fn encryption_password(&self) -> Option<&str> {
+        self.encryption_password
+            .as_deref()
+            .filter(|password| !password.is_empty())
     }
 }
 

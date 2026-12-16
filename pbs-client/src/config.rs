@@ -1,5 +1,6 @@
-use super::error::PbsError;
+use super::{crypt::CryptConfig, error::PbsError};
 use compact_str::CompactString;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct PbsConfig {
@@ -10,6 +11,7 @@ pub struct PbsConfig {
     pub token_secret: CompactString,
     pub fingerprint: Option<CompactString>,
     pub backup_id_prefix: Option<CompactString>,
+    pub crypt_config: Option<Arc<CryptConfig>>,
 }
 
 impl std::fmt::Debug for PbsConfig {
@@ -22,6 +24,7 @@ impl std::fmt::Debug for PbsConfig {
             .field("token_secret", &"<redacted>")
             .field("fingerprint", &self.fingerprint)
             .field("backup_id_prefix", &self.backup_id_prefix)
+            .field("crypt_config", &self.crypt_config)
             .finish()
     }
 }
@@ -62,6 +65,10 @@ impl PbsConfig {
 
     pub fn authorization_header(&self) -> String {
         format!("PBSAPIToken={}:{}", self.token_id, self.token_secret)
+    }
+
+    pub fn crypt(&self) -> Option<&CryptConfig> {
+        self.crypt_config.as_deref()
     }
 
     pub fn base_url(&self) -> &str {

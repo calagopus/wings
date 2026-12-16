@@ -38,7 +38,7 @@ zip = { version = "9.0.0", default-features = false, features = ["bzip2", "defla
 sevenz-rust2 = { version = "0.27.0", features = ["deflate", "compress", "brotli", "zstd", "bzip2", "ppmd", "lz4"] }
 flate2 = { version = "1.1.1", default-features = false, features = ["zlib-ng"] }
 sha2 = { workspace = true }
-hmac = "0.13.0"
+hmac = { workspace = true }
 ddup-bak = { version = "0.15.0", default-features = false, features = ["brotli"] }
 infer = "0.22.0"
 rustls = { workspace = true }
@@ -66,7 +66,7 @@ gzp = { version = "2.0.0", default-features = false, features = ["deflate_zlib_n
 lzma-rust2 = { version = "0.26.0", features = ["optimization"] }
 bzip2 = "0.6.0"
 zstd = { workspace = true }
-base64 = "0.23.0"
+base64 = { workspace = true }
 chunked_vec = "=0.5.1"
 async-channel = "2.5.0"
 lzzzz = "2.0.0"

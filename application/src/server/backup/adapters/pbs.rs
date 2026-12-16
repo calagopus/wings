@@ -33,8 +33,9 @@ use itaf::encoder::{EncoderOptions, ItafEncoder, Metadata as ItafMetadata};
 use pbs_client::{
     accessor::{ArchiveEntry, ArchiveEntryKind, PbsArchive},
     config::PbsConfig,
+    crypt::CryptConfig,
     error::PbsError,
-    manifest::{BackupManifest, MANIFEST_BLOB_NAME},
+    manifest::BackupManifest,
     pxar::{
         EntryKind,
         decoder::{AsyncDecoder, Decoder},
@@ -67,17 +68,6 @@ type GroupLockKey = (
 static GROUP_LOCKS: LazyLock<crate::utils::KeyedLocks<GroupLockKey>> =
     LazyLock::new(crate::utils::KeyedLocks::new);
 
-fn group_lock(config: &PbsConfig, backup_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let key = (
-        config.base_url().into(),
-        config.datastore.clone(),
-        config.namespace.clone().filter(|ns| !ns.is_empty()),
-        backup_id.into(),
-    );
-
-    GROUP_LOCKS.get(key)
-}
-
 pub struct PbsBackup {
     uuid: uuid::Uuid,
     config: PbsConfig,
@@ -85,17 +75,98 @@ pub struct PbsBackup {
     backup_time: i64,
 }
 
-fn build_config(remote: PbsBackupConfiguration) -> PbsConfig {
-    let fingerprint = remote.fingerprint().map(Into::into);
+impl PbsBackup {
+    fn group_lock(config: &PbsConfig, backup_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (
+            config.base_url().into(),
+            config.datastore.clone(),
+            config.namespace.clone().filter(|ns| !ns.is_empty()),
+            backup_id.into(),
+        );
 
-    PbsConfig {
-        url: remote.url.into(),
-        datastore: remote.datastore.into(),
-        namespace: remote.namespace.map(Into::into),
-        token_id: remote.token_id.into(),
-        token_secret: remote.token_secret.into(),
-        fingerprint,
-        backup_id_prefix: remote.backup_id_prefix.map(Into::into),
+        GROUP_LOCKS.get(key)
+    }
+
+    async fn load_crypt_config(
+        key: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Option<Arc<CryptConfig>>, anyhow::Error> {
+        let Some(key) = key else {
+            return Ok(None);
+        };
+
+        let key = key.to_string();
+        let password = password.map(str::to_string);
+        let crypt_config = tokio::task::spawn_blocking(move || {
+            CryptConfig::from_key_file(&key, password.as_deref())
+        })
+        .await??;
+
+        Ok(Some(Arc::new(crypt_config)))
+    }
+
+    fn build_config(
+        remote: PbsBackupConfiguration,
+        crypt_config: Option<Arc<CryptConfig>>,
+    ) -> PbsConfig {
+        let fingerprint = remote.fingerprint().map(Into::into);
+
+        PbsConfig {
+            url: remote.url.into(),
+            datastore: remote.datastore.into(),
+            namespace: remote.namespace.map(Into::into),
+            token_id: remote.token_id.into(),
+            token_secret: remote.token_secret.into(),
+            fingerprint,
+            backup_id_prefix: remote.backup_id_prefix.map(Into::into),
+            crypt_config,
+        }
+    }
+
+    async fn load_config(remote: PbsBackupConfiguration) -> Result<PbsConfig, anyhow::Error> {
+        let crypt_config =
+            Self::load_crypt_config(remote.encryption_key(), remote.encryption_password()).await?;
+
+        Ok(Self::build_config(remote, crypt_config))
+    }
+
+    async fn locate_backup_id(
+        config: &PbsConfig,
+        uuid: uuid::Uuid,
+        backup_time: i64,
+    ) -> Result<compact_str::CompactString, anyhow::Error> {
+        let candidates = PbsClient::new(config.clone())?
+            .snapshot_ids_at(pbs_client::naming::BACKUP_TYPE, backup_time)
+            .await?;
+
+        for backup_id in candidates {
+            if !pbs_client::naming::is_calagopus_id(config.id_prefix(), &backup_id) {
+                continue;
+            }
+
+            let mut reader = PbsBackupReader::connect(config, &backup_id, backup_time).await?;
+            let meta = reader.download_blob(META_BLOB_NAME).await;
+            reader.close().await;
+
+            let Ok(meta) = meta else {
+                continue;
+            };
+            let backup_uuid = serde_json::from_slice::<serde_json::Value>(&meta)
+                .ok()
+                .and_then(|meta| {
+                    meta.get("backup_uuid")
+                        .and_then(|backup_uuid| backup_uuid.as_str())
+                        .and_then(|backup_uuid| uuid::Uuid::parse_str(backup_uuid).ok())
+                });
+
+            if backup_uuid == Some(uuid) {
+                return Ok(backup_id);
+            }
+        }
+
+        Err(anyhow::anyhow!(
+            "no proxmox backup server snapshot at backup-time {backup_time} holds backup {uuid}"
+        ))
     }
 }
 
@@ -116,11 +187,11 @@ impl BackupFindExt for PbsBackup {
         let backup_time = remote.backup_created.as_second();
         let group_id = remote.group_id();
 
-        let config = build_config(remote);
+        let config = Self::load_config(remote).await?;
         let backup_id = match group_id {
             Some(group_id) => pbs_client::naming::backup_id(config.id_prefix(), &group_id),
             // the panel forgets the server once it is deleted or the backup detached
-            None => locate_backup_id(&config, uuid, backup_time).await?,
+            None => Self::locate_backup_id(&config, uuid, backup_time).await?,
         };
 
         Ok(Some(Backup::ProxmoxBackupServer(PbsBackup {
@@ -130,45 +201,6 @@ impl BackupFindExt for PbsBackup {
             backup_time,
         })))
     }
-}
-
-async fn locate_backup_id(
-    config: &PbsConfig,
-    uuid: uuid::Uuid,
-    backup_time: i64,
-) -> Result<compact_str::CompactString, anyhow::Error> {
-    let candidates = PbsClient::new(config.clone())?
-        .snapshot_ids_at(pbs_client::naming::BACKUP_TYPE, backup_time)
-        .await?;
-
-    for backup_id in candidates {
-        if !pbs_client::naming::is_calagopus_id(config.id_prefix(), &backup_id) {
-            continue;
-        }
-
-        let mut reader = PbsBackupReader::connect(config, &backup_id, backup_time).await?;
-        let meta_raw = reader.download_file(META_BLOB_NAME).await;
-        reader.close().await;
-
-        let Ok(meta) = meta_raw.and_then(|raw| pbs_client::datablob::decode_blob(&raw)) else {
-            continue;
-        };
-        let backup_uuid = serde_json::from_slice::<serde_json::Value>(&meta)
-            .ok()
-            .and_then(|meta| {
-                meta.get("backup_uuid")
-                    .and_then(|backup_uuid| backup_uuid.as_str())
-                    .and_then(|backup_uuid| uuid::Uuid::parse_str(backup_uuid).ok())
-            });
-
-        if backup_uuid == Some(uuid) {
-            return Ok(backup_id);
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "no proxmox backup server snapshot at backup-time {backup_time} holds backup {uuid}"
-    ))
 }
 
 #[async_trait::async_trait]
@@ -191,12 +223,12 @@ impl BackupCreateExt for PbsBackup {
         let group_id = remote.group_id().ok_or_else(|| {
             anyhow::anyhow!("panel did not return a backup group for pbs backup {uuid}")
         })?;
-        let config = build_config(remote);
+        let config = Self::load_config(remote).await?;
         config.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
 
         let backup_id = pbs_client::naming::backup_id(config.id_prefix(), &group_id);
 
-        let group_lock = group_lock(&config, &backup_id);
+        let group_lock = Self::group_lock(&config, &backup_id);
         let _group_guard = group_lock.lock().await;
 
         let (archive_reader, archive_writer) = crate::io::pipe::pipe(crate::TRANSFER_BUFFER_SIZE);
@@ -388,13 +420,13 @@ impl BackupStreamCreateExt for PbsBackup {
         };
         let backup_time = remote.backup_created.as_second();
         let server_uuid = remote.server_uuid;
-        let config = build_config(remote);
+        let config = Self::load_config(remote).await?;
         config.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
 
         let backup_id = pbs_client::naming::backup_id(config.id_prefix(), &group_id);
         let compression_threads = state.config.load().system.backups.pbs.create_threads;
 
-        let group_lock = group_lock(&config, &backup_id);
+        let group_lock = Self::group_lock(&config, &backup_id);
         let _group_guard = group_lock.lock().await;
 
         let mut writer = PbsBackupWriter::connect(&config, &backup_id, backup_time).await?;
@@ -462,8 +494,8 @@ impl BackupStreamExt for PbsBackup {
         let mut reader =
             PbsBackupReader::connect(&self.config, &self.backup_id, self.backup_time).await?;
 
-        let meta_raw = reader.download_file(META_BLOB_NAME).await?;
-        let meta = pbs_client::datablob::decode_blob(&meta_raw)?;
+        let manifest = reader.download_manifest().await?;
+        let meta = reader.download_blob(META_BLOB_NAME).await?;
         let meta: serde_json::Value = serde_json::from_slice(&meta)?;
         let file_name = meta
             .get("dump_file_name")
@@ -472,11 +504,7 @@ impl BackupStreamExt for PbsBackup {
             .ok_or_else(|| anyhow::anyhow!("pbs snapshot does not contain a database dump"))?;
 
         let mut size = None;
-        if let Ok(manifest_raw) = reader.download_file(MANIFEST_BLOB_NAME).await
-            && let Ok(json) = pbs_client::datablob::decode_blob(&manifest_raw)
-            && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&json)
-            && let Some(files) = manifest.get("files").and_then(|files| files.as_array())
-        {
+        if let Some(files) = manifest.get("files").and_then(|files| files.as_array()) {
             for file in files {
                 if file.get("filename").and_then(|name| name.as_str()) == Some(DUMP_ARCHIVE_NAME) {
                     size = file.get("size").and_then(|size| size.as_u64());
@@ -540,8 +568,9 @@ impl BackupExt for PbsBackup {
         archive_format: StreamableArchiveFormat,
         _range: Option<ByteRange>,
     ) -> Result<ApiResponse, anyhow::Error> {
-        let session =
+        let mut session =
             PbsBackupReader::connect(&self.config, &self.backup_id, self.backup_time).await?;
+        session.download_manifest().await?;
 
         let (pxar_reader, mut pxar_writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
         let (reader, writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
@@ -815,11 +844,8 @@ impl BackupExt for PbsBackup {
         let mut reader =
             PbsBackupReader::connect(&self.config, &self.backup_id, self.backup_time).await?;
 
-        if let Ok(manifest_raw) = reader.download_file(MANIFEST_BLOB_NAME).await
-            && let Ok(json) = pbs_client::datablob::decode_blob(&manifest_raw)
-            && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&json)
-            && let Some(files) = manifest.get("files").and_then(|files| files.as_array())
-        {
+        let manifest = reader.download_manifest().await?;
+        if let Some(files) = manifest.get("files").and_then(|files| files.as_array()) {
             for file in files {
                 if file.get("filename").and_then(|name| name.as_str()) == Some(ARCHIVE_NAME)
                     && let Some(size) = file.get("size").and_then(|size| size.as_u64())
@@ -976,7 +1002,7 @@ impl BackupExt for PbsBackup {
             .invalidate_cached_browse(self.uuid)
             .await;
 
-        let group_lock = group_lock(&self.config, &self.backup_id);
+        let group_lock = Self::group_lock(&self.config, &self.backup_id);
         let _group_guard = group_lock.lock().await;
 
         let client = PbsClient::new(self.config.clone())?;
@@ -1003,6 +1029,7 @@ impl BackupExt for PbsBackup {
     ) -> Result<Arc<dyn VirtualReadableFilesystem>, anyhow::Error> {
         let archive =
             Arc::new(PbsArchive::connect(&self.config, &self.backup_id, self.backup_time).await?);
+        archive.read_manifest().await?;
 
         let catalog = archive.read_catalog().await?;
         let entries =
@@ -1744,6 +1771,7 @@ impl BackupTestExt for PbsBackup {
             anyhow::anyhow!("no proxmox backup server configuration was provided")
         })?;
         let fingerprint = remote.fingerprint().map(Into::into);
+        Self::load_crypt_config(remote.encryption_key(), remote.encryption_password()).await?;
 
         let client = PbsClient::new(PbsConfig {
             url: remote.url.into(),
@@ -1753,6 +1781,7 @@ impl BackupTestExt for PbsBackup {
             token_secret: remote.token_secret.into(),
             fingerprint,
             backup_id_prefix: None,
+            crypt_config: None,
         })?;
         client.check_access().await?;
 
@@ -1773,13 +1802,13 @@ impl BackupCleanExt for PbsBackup {
         let Some(group_id) = remote.group_id() else {
             return Ok(());
         };
-        let config = build_config(remote);
+        let config = Self::build_config(remote, None);
         let backup_id = pbs_client::naming::backup_id(config.id_prefix(), &group_id);
 
         tokio::spawn(async move {
             for attempt in 1..=CLEAN_ATTEMPTS {
                 let result = async {
-                    let group_lock = group_lock(&config, &backup_id);
+                    let group_lock = Self::group_lock(&config, &backup_id);
                     let _group_guard = group_lock.lock().await;
 
                     PbsClient::new(config.clone())?

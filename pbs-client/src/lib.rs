@@ -1,6 +1,7 @@
 pub mod accessor;
 pub mod catalog;
 pub mod config;
+pub mod crypt;
 pub mod datablob;
 pub mod error;
 pub mod h2;

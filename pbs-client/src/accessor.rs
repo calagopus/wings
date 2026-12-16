@@ -1,8 +1,10 @@
 use super::{
     config::PbsConfig,
+    crypt::CryptConfig,
     datablob,
     error::PbsError,
     h2::H2Transport,
+    manifest::{BackupManifest, MANIFEST_BLOB_NAME},
     pxar::{
         EntryKind,
         accessor::{Accessor, FileContents, ReadAt},
@@ -89,6 +91,7 @@ impl ChunkCache {
 
 struct ChunkReaderInner {
     transport: H2Transport,
+    crypt: Option<Arc<CryptConfig>>,
     ends: Vec<u64>,
     digests: Vec<[u8; 32]>,
     size: u64,
@@ -115,10 +118,14 @@ impl ChunkReaderInner {
             .download("chunk", &[("digest", hex::encode(digest))])
             .await
             .map_err(std::io::Error::other)?;
-        let plaintext = tokio::task::spawn_blocking(move || datablob::decode_blob(&encoded))
-            .await
-            .map_err(std::io::Error::other)?
-            .map_err(std::io::Error::other)?;
+        let crypt = self.crypt.clone();
+        let digest = *digest;
+        let plaintext = tokio::task::spawn_blocking(move || {
+            datablob::decode_chunk(&encoded, &digest, crypt.as_deref())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)?;
         let plaintext = Arc::new(plaintext);
 
         self.cache
@@ -277,6 +284,7 @@ impl PbsArchive {
             reader: ChunkReader {
                 inner: Arc::new(ChunkReaderInner {
                     transport,
+                    crypt: config.crypt_config.clone(),
                     ends,
                     digests,
                     size,
@@ -296,8 +304,23 @@ impl PbsArchive {
         self.reader.inner.transport.close().await;
     }
 
+    pub async fn read_manifest(&self) -> Result<serde_json::Value, PbsError> {
+        let raw = self
+            .reader
+            .inner
+            .transport
+            .download("download", &[("file-name", MANIFEST_BLOB_NAME.to_string())])
+            .await?;
+
+        BackupManifest::parse(
+            &datablob::decode_blob(&raw, None)?,
+            self.reader.inner.crypt.as_deref(),
+        )
+    }
+
     pub async fn read_catalog(&self) -> Result<Vec<u8>, PbsError> {
         let transport = &self.reader.inner.transport;
+        let crypt = &self.reader.inner.crypt;
 
         let index = transport
             .download(
@@ -312,9 +335,12 @@ impl PbsArchive {
             let encoded = transport
                 .download("chunk", &[("digest", hex::encode(digest))])
                 .await?;
-            let plaintext = tokio::task::spawn_blocking(move || datablob::decode_blob(&encoded))
-                .await
-                .map_err(|err| PbsError::Transport(err.to_string().into()))??;
+            let crypt = crypt.clone();
+            let plaintext = tokio::task::spawn_blocking(move || {
+                datablob::decode_chunk(&encoded, &digest, crypt.as_deref())
+            })
+            .await
+            .map_err(|err| PbsError::Transport(err.to_string().into()))??;
 
             if catalog.len().saturating_add(plaintext.len()) > MAX_CATALOG_SIZE {
                 return Err(PbsError::Decode("catalog: size exceeds limit".into()));
