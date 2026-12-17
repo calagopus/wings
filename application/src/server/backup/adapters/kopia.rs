@@ -25,7 +25,7 @@ use crate::{
     },
     utils::{CmpExt, PortablePermissions},
 };
-use compact_str::CompactString;
+use compact_str::{CompactString, ToCompactString};
 use serde::Deserialize;
 use sha2::Digest;
 use std::{
@@ -948,6 +948,7 @@ impl BackupExt for KopiaBackup {
         state: &crate::routes::State,
         archive_format: StreamableArchiveFormat,
         _range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error> {
         let compression_level = state.config.load().system.backups.compression_level;
         let file_compression_threads = state.config.load().api.file_compression_threads;
@@ -1062,11 +1063,11 @@ impl BackupExt for KopiaBackup {
         Ok(ApiResponse::new_stream(reader)
             .with_header(
                 "Content-Disposition",
-                &format!(
-                    "attachment; filename={}.{}",
-                    self.uuid,
-                    archive_format.extension()
-                ),
+                &crate::utils::encode_content_disposition(&crate::utils::download_file_name(
+                    file_name,
+                    &self.uuid.to_compact_string(),
+                    archive_format.extension(),
+                )),
             )
             .with_header("Content-Type", archive_format.mime_type()))
     }

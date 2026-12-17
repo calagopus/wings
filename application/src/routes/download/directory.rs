@@ -34,6 +34,7 @@ mod get {
         pub ignored_files: crate::routes::token::IgnoredFiles,
         pub server_uuid: uuid::Uuid,
         pub unique_id: compact_str::CompactString,
+        pub file_name: Option<compact_str::CompactString>,
     }
 
     impl crate::routes::token::TokenPayload for FolderJwtPayload {
@@ -80,27 +81,14 @@ mod get {
             }
         };
 
-        let mut folder_ascii = String::new();
-        folder_ascii.reserve_exact(file_name.len() + 8);
-
-        for c in file_name.chars() {
-            if c.is_ascii() {
-                folder_ascii.push(c);
-            } else {
-                folder_ascii.push('_');
-            }
-        }
-
-        folder_ascii.push('.');
-        folder_ascii.push_str(data.archive_format.extension());
-
         let mut headers = HeaderMap::new();
         headers.insert(
             "Content-Disposition",
-            format!(
-                "attachment; filename={}",
-                serde_json::Value::String(folder_ascii)
-            )
+            crate::utils::encode_content_disposition(&crate::utils::download_file_name(
+                payload.file_name.as_deref(),
+                &file_name,
+                data.archive_format.extension(),
+            ))
             .parse()?,
         );
         headers.insert("Content-Type", data.archive_format.mime_type().parse()?);

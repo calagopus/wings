@@ -27,6 +27,7 @@ use crate::{
     },
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use compact_str::ToCompactString;
 use sha2::Digest;
 use std::{
     path::{Path, PathBuf},
@@ -569,6 +570,7 @@ impl BackupExt for WingsBackup {
         _state: &crate::routes::State,
         _archive_format: StreamableArchiveFormat,
         range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error> {
         let file = tokio::fs::File::open(&self.path).await?;
         let metadata = file.metadata().await?;
@@ -576,10 +578,12 @@ impl BackupExt for WingsBackup {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_DISPOSITION,
-            HeaderValue::try_from(format!(
-                "attachment; filename={}.{}",
-                self.uuid,
-                self.format.extension()
+            HeaderValue::try_from(crate::utils::encode_content_disposition(
+                &crate::utils::download_file_name(
+                    file_name,
+                    &self.uuid.to_compact_string(),
+                    &self.format.extension(),
+                ),
             ))?,
         );
         headers.insert(

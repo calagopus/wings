@@ -1022,6 +1022,7 @@ impl BackupExt for S3Backup {
         _state: &crate::routes::State,
         _archive_format: StreamableArchiveFormat,
         _range: Option<ByteRange>,
+        _file_name: Option<&str>,
     ) -> Result<crate::response::ApiResponse, anyhow::Error> {
         Err(anyhow::anyhow!(
             "this backup adapter does not support downloads"

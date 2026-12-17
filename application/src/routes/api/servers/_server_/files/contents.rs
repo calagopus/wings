@@ -168,11 +168,8 @@ mod get {
                 if data.download {
                     headers.insert(
                         "Content-Disposition",
-                        format!(
-                            "attachment; filename={}",
-                            serde_json::Value::String(file_name.to_string_lossy().to_string())
-                        )
-                        .parse()?,
+                        crate::utils::encode_content_disposition(&file_name.to_string_lossy())
+                            .parse()?,
                     );
                     headers.insert("Content-Type", "application/octet-stream".parse()?);
                 }
@@ -240,11 +237,7 @@ mod get {
         if data.download {
             headers.insert(
                 "Content-Disposition",
-                format!(
-                    "attachment; filename={}",
-                    serde_json::Value::String(file_name.to_string_lossy().to_string())
-                )
-                .parse()?,
+                crate::utils::encode_content_disposition(&file_name.to_string_lossy()).parse()?,
             );
             headers.insert("Content-Type", "application/octet-stream".parse()?);
         }

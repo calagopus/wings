@@ -244,8 +244,11 @@ impl Backup {
         state: &crate::routes::State,
         archive_format: StreamableArchiveFormat,
         range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error> {
-        self.inner().download(state, archive_format, range).await
+        self.inner()
+            .download(state, archive_format, range, file_name)
+            .await
     }
 
     pub async fn restore(
@@ -271,19 +274,26 @@ impl Backup {
     pub async fn download_database(
         &self,
         state: &crate::routes::State,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error> {
         if let Backup::Wings(backup) = self {
             return backup
-                .download(state, StreamableArchiveFormat::default(), None)
+                .download(state, StreamableArchiveFormat::default(), None, file_name)
                 .await;
         }
 
         let stream = self.read_stream(state, None).await?;
+        let (stem, extension) = stream
+            .file_name
+            .split_once('.')
+            .unwrap_or((&stream.file_name, ""));
 
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_DISPOSITION,
-            HeaderValue::try_from(format!("attachment; filename={}", stream.file_name))?,
+            HeaderValue::try_from(crate::utils::encode_content_disposition(
+                &crate::utils::download_file_name(file_name, stem, extension),
+            ))?,
         );
         headers.insert(
             axum::http::header::CONTENT_TYPE,
@@ -373,6 +383,7 @@ pub trait BackupExt {
         state: &crate::routes::State,
         archive_format: StreamableArchiveFormat,
         range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error>;
 
     async fn restore(

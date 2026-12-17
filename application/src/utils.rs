@@ -105,6 +105,81 @@ pub fn is_log_file_name(name: &str) -> bool {
         && is_single_component_file_name(name)
 }
 
+const CONTENT_DISPOSITION_ENCODE_SET: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'!')
+        .remove(b'#')
+        .remove(b'$')
+        .remove(b'&')
+        .remove(b'+')
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'^')
+        .remove(b'_')
+        .remove(b'`')
+        .remove(b'|')
+        .remove(b'~');
+
+const MAX_DOWNLOAD_FILE_NAME_LEN: usize = 200;
+
+pub fn download_file_name(custom: Option<&str>, fallback: &str, extension: &str) -> String {
+    let stem = custom
+        .map(|custom| {
+            let sanitized: String = custom
+                .chars()
+                .map(|c| {
+                    if matches!(c, '/' | '\\') || c.is_control() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+
+            let mut stem = sanitized.trim();
+            if !extension.is_empty()
+                && let Some(split) = stem.len().checked_sub(extension.len() + 1)
+                && let Some((head, suffix)) = stem.split_at_checked(split)
+                && suffix
+                    .strip_prefix('.')
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(extension))
+            {
+                stem = head;
+            }
+
+            slice_up_to(stem, MAX_DOWNLOAD_FILE_NAME_LEN)
+                .trim_end_matches(['.', ' '])
+                .trim()
+                .to_string()
+        })
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| fallback.to_string());
+
+    if extension.is_empty() {
+        stem
+    } else {
+        format!("{stem}.{extension}")
+    }
+}
+
+pub fn encode_content_disposition(file_name: &str) -> String {
+    let fallback: String = file_name
+        .chars()
+        .map(|c| {
+            if !c.is_ascii() || c.is_ascii_control() || matches!(c, '"' | '\\') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encoding::utf8_percent_encode(file_name, CONTENT_DISPOSITION_ENCODE_SET)
+    )
+}
+
 pub fn parse_content_disposition_filename(header: &str) -> Option<String> {
     static RE_STAR: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)filename\*=utf-8''([^;]+)").expect("Failed to compile regex")
@@ -929,6 +1004,133 @@ mod tests {
     #[test]
     fn parse_filename_absent_is_none() {
         assert_eq!(parse_content_disposition_filename("attachment"), None);
+    }
+
+    // download_file_name
+
+    #[test]
+    fn download_file_name_none_uses_unsanitized_fallback() {
+        assert_eq!(
+            download_file_name(None, "backup-1234", "tar.gz"),
+            "backup-1234.tar.gz"
+        );
+        assert_eq!(download_file_name(None, "a/b", "zip"), "a/b.zip");
+    }
+
+    #[test]
+    fn download_file_name_sanitizes_separators_and_controls() {
+        assert_eq!(
+            download_file_name(Some("  a/b\\c\nd\u{7}e  "), "fb", "zip"),
+            "a_b_c_d_e.zip"
+        );
+    }
+
+    #[test]
+    fn download_file_name_strips_existing_extension_once_case_insensitively() {
+        assert_eq!(
+            download_file_name(Some("World.TAR.GZ"), "fb", "tar.gz"),
+            "World.tar.gz"
+        );
+        assert_eq!(
+            download_file_name(Some("x.zip.zip"), "fb", "zip"),
+            "x.zip.zip"
+        );
+        assert_eq!(download_file_name(Some("xzip"), "fb", "zip"), "xzip.zip");
+    }
+
+    #[test]
+    fn download_file_name_empty_extension_has_no_dot() {
+        assert_eq!(download_file_name(Some("name"), "fb", ""), "name");
+        assert_eq!(download_file_name(Some("file.txt"), "fb", ""), "file.txt");
+        assert_eq!(download_file_name(None, "fb", ""), "fb");
+    }
+
+    #[test]
+    fn download_file_name_empty_stem_uses_fallback() {
+        for custom in ["", "   ", ".", ". . ", ".zip", " .ZIP "] {
+            assert_eq!(
+                download_file_name(Some(custom), "fb", "zip"),
+                "fb.zip",
+                "{custom:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_file_name_caps_stem_on_char_boundary() {
+        assert_eq!(
+            download_file_name(Some(&"é".repeat(150)), "fb", "zip"),
+            format!("{}.zip", "é".repeat(100))
+        );
+        // byte 200 falls inside a two-byte char
+        assert_eq!(
+            download_file_name(Some(&format!("a{}", "é".repeat(150))), "fb", "zip"),
+            format!("a{}.zip", "é".repeat(99))
+        );
+        assert_eq!(
+            download_file_name(Some(&format!("{}.zip", "a".repeat(250))), "fb", "zip"),
+            format!("{}.zip", "a".repeat(200))
+        );
+    }
+
+    #[test]
+    fn download_file_name_trims_trailing_dots_left_by_the_cap() {
+        assert_eq!(
+            download_file_name(Some(&format!("{}. bbb", "a".repeat(198))), "fb", "zip"),
+            format!("{}.zip", "a".repeat(198))
+        );
+    }
+
+    // content_disposition
+
+    #[test]
+    fn content_disposition_plain_ascii() {
+        assert_eq!(
+            encode_content_disposition("report.pdf"),
+            "attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf"
+        );
+    }
+
+    #[test]
+    fn content_disposition_escapes_fallback_and_encodes_star() {
+        assert_eq!(
+            encode_content_disposition("a\"b\\c\u{1}d"),
+            "attachment; filename=\"a_b_c_d\"; filename*=UTF-8''a%22b%5Cc%01d"
+        );
+        assert_eq!(
+            encode_content_disposition("a b%;'é!#$&+-.^_`|~"),
+            "attachment; filename=\"a b%;'_!#$&+-.^_`|~\"; filename*=UTF-8''a%20b%25%3B%27%C3%A9!#$&+-.^_`|~"
+        );
+    }
+
+    #[test]
+    fn content_disposition_is_always_a_valid_header_value() {
+        for name in ["a\r\nb", "\0", "\u{7f}", "😀", "日本語.zip", "\"\\", ""] {
+            let value = encode_content_disposition(name);
+            assert!(
+                axum::http::HeaderValue::from_str(&value).is_ok(),
+                "{name:?} -> {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_disposition_round_trips_through_parse() {
+        for name in [
+            "plain.txt",
+            "a\"b.txt",
+            "semi;colon.txt",
+            "100%.txt",
+            "it's.txt",
+            "with space.txt",
+            "😀 émoji.tar.gz",
+            "日本語.zip",
+        ] {
+            assert_eq!(
+                parse_content_disposition_filename(&encode_content_disposition(name)).as_deref(),
+                Some(name)
+            );
+        }
     }
 
     // deduplicate_paths

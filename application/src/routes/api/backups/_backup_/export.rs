@@ -164,7 +164,7 @@ mod post {
                             }
                             _ => {
                                 let response =
-                                    backup.download(&state, data.archive_format, None).await?;
+                                    backup.download(&state, data.archive_format, None, None).await?;
 
                                 if let Some(length) = response
                                     .headers

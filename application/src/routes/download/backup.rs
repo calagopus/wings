@@ -32,6 +32,7 @@ mod get {
         pub unique_id: compact_str::CompactString,
         #[serde(default)]
         pub database: bool,
+        pub file_name: Option<compact_str::CompactString>,
     }
 
     impl crate::routes::token::TokenPayload for BackupJwtPayload {
@@ -85,7 +86,9 @@ mod get {
         };
 
         let download = if payload.database {
-            backup.download_database(&state).await
+            backup
+                .download_database(&state, payload.file_name.as_deref())
+                .await
         } else {
             let range = ByteRange::from_headers(&headers);
             if let Some(range) = range
@@ -98,7 +101,14 @@ mod get {
                     .ok();
             }
 
-            backup.download(&state, data.archive_format, range).await
+            backup
+                .download(
+                    &state,
+                    data.archive_format,
+                    range,
+                    payload.file_name.as_deref(),
+                )
+                .await
         };
 
         match download {

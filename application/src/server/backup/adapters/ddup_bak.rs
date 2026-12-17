@@ -23,6 +23,7 @@ use crate::{
     },
     utils::PortablePermissions,
 };
+use compact_str::ToCompactString;
 use ddup_bak::archive::entries::Entry;
 use ignore::WalkBuilder;
 use itaf::encoder::{EncoderOptions, ItafEncoder, Metadata};
@@ -716,6 +717,7 @@ impl BackupExt for DdupBakBackup {
         state: &crate::routes::State,
         archive_format: StreamableArchiveFormat,
         _range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error> {
         let repository = get_repository(&state.config).await?;
 
@@ -820,11 +822,11 @@ impl BackupExt for DdupBakBackup {
         Ok(ApiResponse::new_stream(reader)
             .with_header(
                 "Content-Disposition",
-                &format!(
-                    "attachment; filename={}.{}",
-                    self.uuid,
-                    archive_format.extension()
-                ),
+                &crate::utils::encode_content_disposition(&crate::utils::download_file_name(
+                    file_name,
+                    &self.uuid.to_compact_string(),
+                    archive_format.extension(),
+                )),
             )
             .with_header("Content-Type", archive_format.mime_type()))
     }

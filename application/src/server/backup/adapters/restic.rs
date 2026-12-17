@@ -903,6 +903,7 @@ impl BackupExt for ResticBackup {
         state: &crate::routes::State,
         archive_format: StreamableArchiveFormat,
         _range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<crate::response::ApiResponse, anyhow::Error> {
         let compression_level = state.config.load().system.backups.compression_level;
         let (reader, writer) = crate::io::pipe::pipe(crate::BUFFER_SIZE);
@@ -1146,11 +1147,11 @@ impl BackupExt for ResticBackup {
         Ok(ApiResponse::new_stream(reader)
             .with_header(
                 "Content-Disposition",
-                &format!(
-                    "attachment; filename={}.{}",
-                    self.uuid,
-                    archive_format.extension()
-                ),
+                &crate::utils::encode_content_disposition(&crate::utils::download_file_name(
+                    file_name,
+                    &self.uuid.to_compact_string(),
+                    archive_format.extension(),
+                )),
             )
             .with_header("Content-Type", archive_format.mime_type()))
     }

@@ -13,6 +13,7 @@ use crate::{
         },
     },
 };
+use compact_str::ToCompactString;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicU64},
@@ -271,6 +272,7 @@ impl BackupExt for ZfsBackup {
         state: &crate::routes::State,
         archive_format: StreamableArchiveFormat,
         _range: Option<ByteRange>,
+        file_name: Option<&str>,
     ) -> Result<ApiResponse, anyhow::Error> {
         let reader = self
             .snapshot_dir(&state.config)
@@ -284,11 +286,11 @@ impl BackupExt for ZfsBackup {
         Ok(ApiResponse::new_stream(reader)
             .with_header(
                 "Content-Disposition",
-                &format!(
-                    "attachment; filename={}.{}",
-                    self.uuid,
-                    archive_format.extension()
-                ),
+                &crate::utils::encode_content_disposition(&crate::utils::download_file_name(
+                    file_name,
+                    &self.uuid.to_compact_string(),
+                    archive_format.extension(),
+                )),
             )
             .with_header("Content-Type", archive_format.mime_type()))
     }
