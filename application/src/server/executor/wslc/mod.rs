@@ -160,7 +160,7 @@ impl crate::server::configuration::ServerConfiguration {
                 "{}/{}:{}",
                 crate::server::configuration::CONTAINER_ROOT,
                 crate::server::filesystem::trash::TRASH_DIRECTORY,
-                super::docker::TRASH_TMPFS_OPTIONS
+                super::docker::trash_tmpfs_options()
             ),
         ]);
         match config.load().docker.shm_size.as_bytes() {
@@ -979,7 +979,7 @@ impl WslcExecutor {
                 format!(
                     "/mnt/server/{}:{}",
                     crate::server::filesystem::trash::TRASH_DIRECTORY,
-                    super::docker::TRASH_TMPFS_OPTIONS
+                    super::docker::trash_tmpfs_options()
                 ),
             ]);
         }
