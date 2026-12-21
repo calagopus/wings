@@ -19,6 +19,8 @@ mod post {
         adapter: BackupAdapter,
         uuid: uuid::Uuid,
         ignore: compact_str::CompactString,
+        #[serde(default)]
+        forced_ignore: compact_str::CompactString,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -58,7 +60,14 @@ mod post {
         tokio::spawn(async move {
             if let Err(err) = state
                 .backup_manager
-                .create_reserved(reservation, data.adapter, &server, data.uuid, data.ignore)
+                .create_reserved(
+                    reservation,
+                    data.adapter,
+                    &server,
+                    data.uuid,
+                    data.ignore,
+                    data.forced_ignore,
+                )
                 .await
             {
                 tracing::error!(

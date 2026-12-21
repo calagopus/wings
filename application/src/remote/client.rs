@@ -805,7 +805,7 @@ impl Client {
         name: Option<&str>,
         backup_group: Option<uuid::Uuid>,
         ignored_files: &[impl Serialize + Debug + AsRef<str>],
-    ) -> Result<(BackupAdapter, uuid::Uuid), anyhow::Error> {
+    ) -> Result<(BackupAdapter, uuid::Uuid, compact_str::CompactString), anyhow::Error> {
         tracing::info!("creating backup");
 
         let response: Response = self
@@ -824,9 +824,11 @@ impl Client {
         struct Response {
             adapter: BackupAdapter,
             uuid: uuid::Uuid,
+            #[serde(default)]
+            forced_ignore: compact_str::CompactString,
         }
 
-        Ok((response.adapter, response.uuid))
+        Ok((response.adapter, response.uuid, response.forced_ignore))
     }
 
     #[tracing::instrument(skip(self))]

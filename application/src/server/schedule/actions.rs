@@ -694,7 +694,7 @@ impl ScheduleAction {
                     .resolve_optional(name.as_ref(), "name")?
                     .map(|name| name.as_str());
 
-                let (adapter, uuid) = match state
+                let (adapter, uuid, forced_ignore) = match state
                     .config
                     .client
                     .create_backup(
@@ -737,7 +737,7 @@ impl ScheduleAction {
                     async move {
                         if let Err(err) = state
                             .backup_manager
-                            .create(adapter, &server, uuid, ignored_files)
+                            .create(adapter, &server, uuid, ignored_files, forced_ignore)
                             .await
                         {
                             tracing::error!(

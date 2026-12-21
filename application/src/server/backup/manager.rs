@@ -302,12 +302,13 @@ impl BackupManager {
         server: &crate::server::Server,
         uuid: uuid::Uuid,
         ignore: compact_str::CompactString,
+        forced_ignore: compact_str::CompactString,
     ) -> Result<RawServerBackup, anyhow::Error> {
         let Some(reservation) = self.reserve_create(server, uuid, adapter) else {
             return Err(anyhow::anyhow!("backup {uuid} is already being created"));
         };
 
-        self.create_reserved(reservation, adapter, server, uuid, ignore)
+        self.create_reserved(reservation, adapter, server, uuid, ignore, forced_ignore)
             .await
     }
 
@@ -318,6 +319,7 @@ impl BackupManager {
         server: &crate::server::Server,
         uuid: uuid::Uuid,
         ignore: compact_str::CompactString,
+        forced_ignore: compact_str::CompactString,
     ) -> Result<RawServerBackup, anyhow::Error> {
         let BackupReservation {
             _guard: _in_flight,
@@ -346,6 +348,10 @@ impl BackupManager {
             for line in pteroignore.lines() {
                 ignore_builder.push_line(line);
             }
+        }
+
+        for line in forced_ignore.lines() {
+            ignore_builder.push_line(line);
         }
 
         for line in server.configuration.read().await.egg.file_denylist.iter() {
