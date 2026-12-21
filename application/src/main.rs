@@ -557,6 +557,22 @@ async fn main_rt() {
                     _ => {}
                 }
 
+                match docker.version().await {
+                    Ok(version) => {
+                        let podman = version.components.is_some_and(|components| {
+                            components.iter().any(|component| {
+                                component.name.eq_ignore_ascii_case("Podman Engine")
+                            })
+                        });
+                        if podman {
+                            tracing::info!("detected podman engine");
+                        }
+
+                        crate::server::executor::docker::set_engine_podman(podman);
+                    }
+                    Err(err) => tracing::warn!("failed to get docker version: {:?}", err),
+                }
+
                 if let Err(err) = config.ensure_docker_network(&docker).await {
                     exit_error!("failed to boot server executor: {:?}", err);
                 }

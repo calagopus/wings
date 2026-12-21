@@ -669,7 +669,7 @@ impl crate::server::configuration::ServerConfiguration {
                             crate::server::configuration::CONTAINER_ROOT,
                             crate::server::filesystem::trash::TRASH_DIRECTORY
                         ),
-                        TRASH_TMPFS_OPTIONS.to_string(),
+                        trash_tmpfs_options().to_string(),
                     ),
                 ])),
                 log_config: Some(bollard::plugin::HostConfigLogConfig {
@@ -822,7 +822,28 @@ impl crate::server::configuration::ServerConfiguration {
 }
 
 /// An empty read-only mount hiding the host-side trash directory from the container.
-pub const TRASH_TMPFS_OPTIONS: &str = "ro,nosuid,nodev,noexec,size=4k";
+const TRASH_TMPFS_OPTIONS: &str = "ro,nosuid,nodev,noexec,size=4k";
+/// Podman copies the shadowed directory into a tmpfs by default, which fills the 4k mount
+/// and exposes the trash; docker rejects `notmpcopyup`. (tldr: I hate podman.)
+const PODMAN_TRASH_TMPFS_OPTIONS: &str = "ro,nosuid,nodev,noexec,size=4k,notmpcopyup";
+
+static ENGINE_PODMAN: OnceLock<bool> = OnceLock::new();
+
+pub fn set_engine_podman(podman: bool) {
+    let _ = ENGINE_PODMAN.set(podman);
+}
+
+pub fn engine_podman() -> bool {
+    ENGINE_PODMAN.get().copied().unwrap_or(false)
+}
+
+pub fn trash_tmpfs_options() -> &'static str {
+    if engine_podman() {
+        PODMAN_TRASH_TMPFS_OPTIONS
+    } else {
+        TRASH_TMPFS_OPTIONS
+    }
+}
 
 const TRANSIENT_JSON_ATTEMPTS: u32 = 4;
 const TRANSIENT_JSON_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
@@ -1143,7 +1164,7 @@ impl DockerExecutor {
                             "/mnt/server/{}",
                             crate::server::filesystem::trash::TRASH_DIRECTORY
                         ),
-                        TRASH_TMPFS_OPTIONS.to_string(),
+                        trash_tmpfs_options().to_string(),
                     );
                 }
 
