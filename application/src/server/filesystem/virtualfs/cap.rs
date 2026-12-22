@@ -3204,7 +3204,6 @@ mod tests {
     // VirtualCapFilesystem::async_quota_copy_from
     #[cfg(unix)]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn quota_copy_from_refuses_denied_destinations_and_leaves_them_untouched() {
         with_one_blocking_worker(|| async {
             let mut fixture = ListingFixture::new(0).await?;
@@ -3367,7 +3366,7 @@ mod tests {
     // VirtualCapFilesystem::create_symlink_with_metadata
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn create_symlink_with_metadata_sets_link_mtime_and_owner() {
         use std::os::unix::fs::MetadataExt;
 

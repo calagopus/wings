@@ -1489,7 +1489,6 @@ mod tests {
 
     // TrashManager
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn trash_then_restore_round_trips_a_directory() {
         Server::with_mock(|server| async move {
             server.filesystem.trash.set_retention(Some(60));
@@ -1539,7 +1538,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn restore_reports_conflict_unless_overwrite() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1574,7 +1572,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn restore_to_another_directory_creates_parents() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1608,7 +1605,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn load_rebuilds_index_and_drops_orphans() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1653,7 +1649,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn purge_expired_respects_retention_and_disabled_state() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1697,7 +1692,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn ensure_headroom_purges_oldest_first() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1740,7 +1734,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn usage_threshold_purges_oldest_until_below() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1805,7 +1798,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn restore_inner_moves_one_child_and_persists_size() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1839,7 +1831,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn restore_inner_conflicts_on_occupied_or_empty_target() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1872,7 +1863,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn return_restoration_puts_item_back_into_its_slot() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1908,7 +1898,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn return_restoration_refuses_a_replaced_destination() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1946,7 +1935,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn return_restoration_refuses_an_occupied_slot() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1970,7 +1958,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn return_restoration_is_unavailable_once_the_entry_is_restored() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -1998,7 +1985,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn is_inner_ignored_matches_rules_against_the_original_path() {
         Server::with_mock(|server| async move {
             let entry = trash_world(&server).await;
@@ -2037,7 +2023,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn virtual_listing_hides_ignored_children() {
         Server::with_mock(|server| async move {
             let entry = trash_world(&server).await;
@@ -2075,7 +2060,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn resolve_inner_reads_a_file_inside_a_directory_entry() {
         Server::with_mock(|server| async move {
             let entry = trash_world(&server).await;
@@ -2096,7 +2080,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn resolve_inner_reads_a_file_entry_with_an_empty_inner_path() {
         Server::with_mock(|server| async move {
             std::fs::write(root(&server).join("a.txt"), b"alpha").unwrap();
@@ -2123,7 +2106,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn resolve_inner_filesystem_denies_paths_outside_the_payload() {
         Server::with_mock(|server| async move {
             std::fs::write(root(&server).join("secret.txt"), b"secret").unwrap();
@@ -2152,7 +2134,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn resolve_inner_does_not_follow_symlinks_out_of_the_payload() {
         Server::with_mock(|server| async move {
             std::fs::write(root(&server).join("secret.txt"), b"secret").unwrap();
@@ -2181,7 +2162,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn resolve_inner_does_not_follow_symlinks_to_ignored_files() {
         Server::with_mock(|server| async move {
             let entry = trash_world(&server).await;
@@ -2211,7 +2191,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn resolve_inner_rejects_ignored_paths_and_ancestors() {
         Server::with_mock(|server| async move {
             let entry = trash_world(&server).await;
@@ -2240,7 +2219,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn emptied_entry_survives_while_a_restoration_can_be_undone() {
         Server::with_mock(|server| async move {
             let (entry, region) = empty_world(&server).await;
@@ -2261,7 +2239,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn emptied_entry_is_purged_once_restorations_expire() {
         Server::with_mock(|server| async move {
             let (entry, _) = empty_world(&server).await;
@@ -2281,7 +2258,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn non_empty_entry_is_never_spent() {
         Server::with_mock(|server| async move {
             let entry = trash_world(&server).await;
@@ -2295,7 +2271,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn file_entry_is_never_spent() {
         Server::with_mock(|server| async move {
             std::fs::write(root(&server).join("a.txt"), b"").unwrap();
@@ -2326,7 +2301,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn restore_carries_ignored_flags_hidden_payload_contents() {
         Server::with_mock(|server| async move {
             let entry = trash_plugins(&server).await;
@@ -2382,7 +2356,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn restore_carries_ignored_flags_overwriting_a_hiding_directory() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -2415,7 +2388,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn payload_holds_ignored_only_for_hidden_contents() {
         Server::with_mock(|server| async move {
             let plugins = trash_plugins(&server).await;
@@ -2474,7 +2446,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn trashed_file_cannot_forge_entry_metadata() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -2498,7 +2469,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn files_with_reserved_names_round_trip() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -2552,7 +2522,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn directories_with_reserved_names_survive_a_partial_restore() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -2597,7 +2566,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn load_rejects_metadata_with_unclean_paths() {
         Server::with_mock(|server| async move {
             let root = root(&server);
@@ -2667,7 +2635,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn load_accepts_metadata_in_the_released_format() {
         Server::with_mock(|server| async move {
             let root = root(&server);

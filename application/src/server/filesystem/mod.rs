@@ -3713,7 +3713,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn copy_path_applies_mode_and_owner_on_the_open_file() -> Result<(), anyhow::Error> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3834,7 +3833,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn create_chowned_dir_all_chowns_created_components_and_applies_mode_to_leaf()
     -> Result<(), anyhow::Error> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

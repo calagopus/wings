@@ -3465,7 +3465,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn lchown_with_trailing_separator_changes_the_directory() {
         let (dir, filesystem) = temp_filesystem();
         std::fs::create_dir(dir.path().join("a")).unwrap();
@@ -3481,7 +3481,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn lchown_changes_leaf_symlinks_and_fifos_without_following() {
         let (dir, filesystem) = temp_filesystem();
         std::fs::write(dir.path().join("target"), "x").unwrap();
@@ -3502,7 +3502,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn lchown_follows_in_root_symlinked_parents() {
         let (dir, filesystem) = temp_filesystem();
         std::fs::create_dir(dir.path().join("real")).unwrap();
@@ -3517,7 +3517,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn lchown_trailing_separator_on_symlink_changes_its_directory() {
         let (dir, filesystem) = temp_filesystem();
         std::fs::create_dir(dir.path().join("real")).unwrap();
@@ -3533,7 +3533,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn lchown_on_the_root_changes_the_base_directory() {
         let (dir, filesystem) = temp_filesystem();
         let (uid, gid) = new_owner();
@@ -3678,7 +3678,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn walk_entry_lchown_changes_the_entry_without_following_symlinks() {
         let (dir, filesystem) = temp_filesystem();
         std::fs::create_dir(dir.path().join("tree")).unwrap();
@@ -3702,7 +3702,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    #[ignore = "requires root"]
     fn walk_entry_lchown_stays_bound_to_the_listed_directory() {
         let (dir, filesystem) = temp_filesystem();
         let outside = tempfile::tempdir().unwrap();

@@ -465,7 +465,6 @@ mod tests {
 
     // create_with_parent
     #[test]
-    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
     fn create_with_parent_retries_once_after_creating_parents() {
         tokio_test::block_on(async {
             let (_temp, server) = crate::server::Server::mock_in_tempdir().await;
