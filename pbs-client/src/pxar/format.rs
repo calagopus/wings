@@ -101,6 +101,17 @@ pub fn validate_filename(name: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn validate_encodable_filename(name: &[u8]) -> std::io::Result<()> {
+    validate_filename(name)?;
+    if name.len() as u64 + 1 > MAX_FILENAME_LEN {
+        return Err(std::io::Error::other(
+            "pxar: filename exceeds maximum length",
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn bst_copy<F: FnMut(usize, usize)>(n: usize, mut copy: F) {
     if n == 0 {
         return;

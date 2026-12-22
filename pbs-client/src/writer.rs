@@ -5,6 +5,7 @@ use super::{
     error::PbsError,
     h2::H2Transport,
     manifest::{BackupManifest, CryptMode, FileInfo, MANIFEST_BLOB_NAME},
+    reader::DynamicIndex,
 };
 use bytes::Bytes;
 use futures::StreamExt;
@@ -84,12 +85,12 @@ impl PbsBackupWriter {
                 &[("archive-name", MANIFEST_BLOB_NAME.to_string())],
             )
             .await?;
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&datablob::decode_blob(&manifest, None)?)
-                .map_err(|err| PbsError::Decode(err.to_string().into()))?;
-        if BackupManifest::key_fingerprint(&manifest)?
-            != self.crypt.as_deref().map(CryptConfig::fingerprint)
-        {
+        let manifest = BackupManifest::parse(
+            &datablob::decode_blob(&manifest, None)?,
+            self.crypt.as_deref(),
+        )?;
+        let file = manifest.file(archive_name)?;
+        if file.crypt_mode != CryptMode::of(self.crypt.as_deref()) {
             return Ok(HashSet::new());
         }
 
@@ -97,9 +98,8 @@ impl PbsBackupWriter {
             .transport
             .download("previous", &[("archive-name", archive_name.to_string())])
             .await?;
-        Ok(crate::reader::parse_dynamic_index(&index)?
-            .into_iter()
-            .collect())
+        let index = DynamicIndex::parse(&index, file)?;
+        Ok(index.entries().iter().map(|(_, digest)| *digest).collect())
     }
 
     pub async fn upload_archive<R: AsyncRead + Send + Unpin + 'static>(

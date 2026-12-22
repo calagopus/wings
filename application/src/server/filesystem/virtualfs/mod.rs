@@ -919,20 +919,19 @@ pub trait VirtualWritableFilesystem: VirtualReadableFilesystem {
 
     fn quota_copy_from(
         &self,
-        source_server: &crate::server::Server,
+        source_filesystem: &cap::VirtualCapFilesystem,
         source: &Path,
         destination: &Path,
         permissions: Option<PortablePermissions>,
         progress: Option<&Arc<std::sync::atomic::AtomicU64>>,
         listener: crate::io::abort::AbortListener,
     ) -> Result<u64, anyhow::Error>;
-    /// Copies the regular file at `source` on `source_server`'s own filesystem to
-    /// `destination` here, through the server's quota accounting. Only a primary
-    /// server filesystem can do this, and `destination` is judged like any other
-    /// file created here.
+    /// Copies the regular file at `source` on `source_filesystem` to `destination`
+    /// here, through the server's quota accounting. Only a primary server filesystem
+    /// can do this, and both ends are judged by the files that were really opened.
     async fn async_quota_copy_from(
         &self,
-        source_server: &crate::server::Server,
+        source_filesystem: &cap::VirtualCapFilesystem,
         source: &Path,
         destination: &Path,
         permissions: Option<PortablePermissions>,

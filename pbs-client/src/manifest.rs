@@ -1,12 +1,14 @@
 use super::{crypt::CryptConfig, error::PbsError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_BLOB_NAME: &str = "index.json.blob";
 
-#[derive(Serialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum CryptMode {
+    #[default]
     None,
+    SignOnly,
     Encrypt,
 }
 
@@ -19,10 +21,11 @@ impl CryptMode {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct FileInfo {
     pub filename: String,
+    #[serde(default)]
     pub crypt_mode: CryptMode,
     pub size: u64,
     pub csum: String,
@@ -42,15 +45,27 @@ impl FileInfo {
             csum: hex::encode(csum),
         }
     }
+
+    pub fn verify(&self, size: u64, csum: &[u8; 32]) -> Result<(), PbsError> {
+        if self.size != size || self.csum != hex::encode(csum) {
+            return Err(PbsError::Decode(compact_str::format_compact!(
+                "'{}' does not match its manifest entry",
+                self.filename
+            )));
+        }
+
+        Ok(())
+    }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct BackupManifest {
     pub backup_type: String,
     pub backup_id: String,
     pub backup_time: i64,
     pub files: Vec<FileInfo>,
+    #[serde(default)]
     pub unprotected: serde_json::Value,
 }
 
@@ -117,6 +132,17 @@ impl BackupManifest {
 
     pub fn add_file(&mut self, file: FileInfo) {
         self.files.push(file);
+    }
+
+    pub fn file(&self, file_name: &str) -> Result<&FileInfo, PbsError> {
+        self.files
+            .iter()
+            .find(|file| file.filename == file_name)
+            .ok_or_else(|| {
+                PbsError::Decode(compact_str::format_compact!(
+                    "'{file_name}' is not listed in the manifest"
+                ))
+            })
     }
 
     pub fn to_json_bytes(&self, crypt: Option<&CryptConfig>) -> Result<Vec<u8>, PbsError> {
@@ -190,7 +216,7 @@ impl BackupManifest {
         }
     }
 
-    pub fn parse(data: &[u8], crypt: Option<&CryptConfig>) -> Result<serde_json::Value, PbsError> {
+    pub fn parse(data: &[u8], crypt: Option<&CryptConfig>) -> Result<Self, PbsError> {
         let manifest: serde_json::Value = serde_json::from_slice(data).map_err(json_err)?;
         Self::check_key_fingerprint(&manifest, crypt)?;
 
@@ -204,7 +230,7 @@ impl BackupManifest {
             ));
         }
 
-        Ok(manifest)
+        serde_json::from_value(manifest).map_err(json_err)
     }
 }
 

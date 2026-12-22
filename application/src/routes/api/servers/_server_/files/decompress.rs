@@ -82,10 +82,16 @@ mod post {
 
         let source = root.join(data.file);
         let source_type = server.filesystem.probe_file_type(&source).await;
-
-        if ignored
-            .is_ignored_resolved(&server, &source, source_type)
+        let resolved_source = server
+            .filesystem
+            .async_canonicalize(&source)
             .await
+            .unwrap_or_else(|_| source.clone());
+
+        if ignored.is_ignored(&server, &source, source_type).await
+            || ignored
+                .is_ignored(&server, &resolved_source, source_type)
+                .await
         {
             return ApiResponse::error("file not found")
                 .with_status(StatusCode::NOT_FOUND)
@@ -95,6 +101,7 @@ mod post {
         let archive = match crate::server::filesystem::archive::Archive::open(
             server.0.clone(),
             source.clone(),
+            resolved_source,
         )
         .await
         {

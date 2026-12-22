@@ -300,17 +300,37 @@ impl russh_sftp::server::Handler for SftpSession {
             let file_size_cap = self.state.config.load().system.file_history.file_size_cap;
             let diff_key = handle.path.to_string_lossy().to_string();
 
-            match self
-                .server
-                .filesystem
-                .async_read_to_vec(&handle.path, file_size_cap.saturating_add(1) as usize)
-                .await
-            {
+            let after = tokio::task::spawn_blocking({
+                #[cfg(not(target_os = "linux"))]
+                let server = self.server.clone();
+
+                move || {
+                    #[cfg(target_os = "linux")]
+                    let after = handle
+                        .file
+                        .lock()
+                        .read_opened(file_size_cap.saturating_add(1));
+                    #[cfg(not(target_os = "linux"))]
+                    let after = server.filesystem.read_to_vec_resolved(
+                        &handle.path,
+                        file_size_cap.saturating_add(1) as usize,
+                    );
+
+                    (after, handle.diff_before)
+                }
+            })
+            .await;
+            let (after, diff_before) = match after {
+                Ok((after, diff_before)) => (after, diff_before),
+                Err(err) => (Err(err.into()), None),
+            };
+
+            match after {
                 Ok(after) if after.len() as u64 <= file_size_cap => {
                     if let Err(err) = self
                         .server
                         .diff
-                        .record_edit(&diff_key, handle.diff_before, after, Some(self.user_uuid))
+                        .record_edit(&diff_key, diff_before, after, Some(self.user_uuid))
                         .await
                     {
                         tracing::warn!(
@@ -577,7 +597,7 @@ impl russh_sftp::server::Handler for SftpSession {
                     match self
                         .server
                         .filesystem
-                        .async_read_to_vec(&path, cap.saturating_add(1) as usize)
+                        .async_read_to_vec_resolved(&path, cap.saturating_add(1) as usize)
                         .await
                     {
                         Ok(content) if content.len() as u64 <= cap => Some(content),
@@ -873,7 +893,7 @@ impl russh_sftp::server::Handler for SftpSession {
             match self
                 .server
                 .filesystem
-                .async_read_to_vec(&new_path, file_size_cap.saturating_add(1) as usize)
+                .async_read_to_vec_resolved(&new_path, file_size_cap.saturating_add(1) as usize)
                 .await
             {
                 Ok(after) if after.len() as u64 <= file_size_cap => {
@@ -1179,7 +1199,11 @@ impl russh_sftp::server::Handler for SftpSession {
             return Err(StatusCode::NoSuchFile);
         }
 
-        let linkpath = self.server.filesystem.relative_path(Path::new(&linkpath));
+        let linkpath = self
+            .server
+            .filesystem
+            .async_canonicalize_parent(&linkpath)
+            .await;
         let (contents, targetpath) =
             crate::server::filesystem::cap::CapFilesystem::resolve_symlink_contents(
                 &linkpath,
@@ -1195,10 +1219,21 @@ impl russh_sftp::server::Handler for SftpSession {
             Ok(metadata) => metadata,
             Err(_) => return Err(StatusCode::NoSuchFile),
         };
+        let resolved_target = self.server.filesystem.diff_key(&targetpath).await;
+        let resolved_type = match self
+            .server
+            .filesystem
+            .async_symlink_metadata(&resolved_target)
+            .await
+        {
+            Ok(metadata) => metadata.file_type().into(),
+            Err(_) => FileType::File,
+        };
 
         if self
             .async_is_ignored(&targetpath, metadata.file_type().into())
             .await
+            || self.async_is_ignored(&resolved_target, resolved_type).await
             || self.async_is_ignored(&linkpath, FileType::File).await
         {
             return Err(StatusCode::NoSuchFile);
@@ -1207,7 +1242,7 @@ impl russh_sftp::server::Handler for SftpSession {
         if self
             .server
             .filesystem
-            .async_symlink_contents(&contents, &linkpath)
+            .async_symlink_contents_resolved(&contents, &linkpath)
             .await
             .is_err()
         {
@@ -1335,7 +1370,7 @@ impl russh_sftp::server::Handler for SftpSession {
                 let diff_before = if diff_track {
                     match server
                         .filesystem
-                        .read_to_vec(&path, (file_size_cap + 1) as usize)
+                        .read_to_vec_resolved(&path, (file_size_cap + 1) as usize)
                     {
                         Ok(before) if before.len() as u64 <= file_size_cap => Some(before),
                         Ok(_) => {
@@ -1585,5 +1620,190 @@ impl russh_sftp::server::Handler for SftpSession {
         data: Vec<u8>,
     ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
         extended::handle_extended(self, id, command, data).await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::server::{Server, permissions::Permissions};
+    use russh_sftp::server::Handler;
+
+    pub(super) const FILE_PERMISSIONS: &[Permission] = &[
+        Permission::FileSftp,
+        Permission::FileRead,
+        Permission::FileReadContent,
+        Permission::FileCreate,
+        Permission::FileUpdate,
+        Permission::FileDelete,
+    ];
+
+    pub(super) fn session(
+        server: &Server,
+        permissions: &[Permission],
+        ignored: &[&str],
+    ) -> SftpSession {
+        let user_uuid = uuid::Uuid::new_v4();
+        server.user_permissions.set_pushed_permissions(
+            user_uuid,
+            Permissions::from_list(permissions),
+            Some(ignored),
+        );
+
+        let state = server.mock_state();
+
+        SftpSession {
+            limiter: Arc::new(crate::ssh::limiter::SshLimiter::new(state.config.clone())),
+            state,
+            server: server.clone(),
+            user_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            user_uuid,
+            handle_id: 0,
+            handles: HashMap::new(),
+        }
+    }
+
+    pub(super) async fn server_with_secret()
+    -> Result<(tempfile::TempDir, Server, PathBuf), anyhow::Error> {
+        let (temp, server) = Server::mock_in_tempdir().await;
+        let root = server.filesystem.base_path.to_path_buf();
+        write_secret(&root)?;
+
+        Ok((temp, server, root))
+    }
+
+    fn write_secret(root: &Path) -> std::io::Result<()> {
+        std::fs::create_dir(root.join("secret"))?;
+        std::fs::write(root.join("secret/key.txt"), "key")?;
+        std::fs::write(root.join("secret/ok.txt"), "ok")?;
+        std::os::unix::fs::symlink("secret", root.join("peek"))?;
+        std::os::unix::fs::symlink(".", root.join("here"))
+    }
+
+    // SftpSession::symlink
+    #[test]
+    fn symlink_judges_where_the_link_and_its_target_really_are() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server, root) = server_with_secret().await?;
+            std::fs::write(root.join("own.txt"), "own")?;
+            let mut session = session(&server, FILE_PERMISSIONS, &["secret/**"]);
+
+            for (link, target) in [
+                ("/here/secret/planted", "/own.txt"),
+                ("/shown", "/here/secret/key.txt"),
+            ] {
+                assert!(
+                    session
+                        .symlink(1, link.to_string(), target.to_string())
+                        .await
+                        .is_err(),
+                    "{link} -> {target}"
+                );
+            }
+            assert!(std::fs::symlink_metadata(root.join("secret/planted")).is_err());
+            assert!(std::fs::symlink_metadata(root.join("shown")).is_err());
+
+            session
+                .symlink(1, "/here/fine".to_string(), "/own.txt".to_string())
+                .await?;
+            assert_eq!(std::fs::read(root.join("fine"))?, b"own");
+
+            Ok(())
+        })
+    }
+
+    // SftpSession::rename
+    #[test]
+    fn rename_refuses_denied_files_in_every_spelling() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server, root) = server_with_secret().await?;
+            let mut session = session(&server, FILE_PERMISSIONS, &["secret/key.txt"]);
+
+            for path in ["/secret//key.txt", "/secret/./key.txt", "/peek/key.txt"] {
+                assert!(
+                    session
+                        .rename(1, path.to_string(), "/stolen.txt".to_string())
+                        .await
+                        .is_err(),
+                    "{path}"
+                );
+                assert_eq!(std::fs::read(root.join("secret/key.txt"))?, b"key");
+            }
+
+            session
+                .rename(1, "/peek//ok.txt".to_string(), "/moved.txt".to_string())
+                .await?;
+            assert_eq!(std::fs::read(root.join("moved.txt"))?, b"ok");
+
+            Ok(())
+        })
+    }
+
+    /// `Server::mock_in_tempdir` with the file history kept in the temp dir as well.
+    async fn server_with_history() -> Result<(tempfile::TempDir, Server, PathBuf), anyhow::Error> {
+        let temp = tempfile::tempdir()?;
+        let state = crate::routes::AppState::mock();
+        {
+            let config = state.config.mutate_in_place_for_testing();
+            config.system.data_directory =
+                crate::config::SystemPath::new(temp.path().join("data").to_string_lossy());
+            config.system.diffs_directory =
+                crate::config::SystemPath::new(temp.path().join("diffs").to_string_lossy());
+            config.system.disk_check_use_inotify = false;
+        }
+        std::fs::create_dir(temp.path().join("diffs"))?;
+
+        let server = Server::mock(uuid::Uuid::new_v4(), state);
+        server.filesystem.disk_checker.abort();
+        let root = server.filesystem.base_path.to_path_buf();
+        std::fs::create_dir_all(&root)?;
+        server.filesystem.attach().await;
+        write_secret(&root)?;
+
+        Ok((temp, server, root))
+    }
+
+    // SftpSession::close
+    #[test]
+    fn close_records_the_written_file_not_one_swapped_in() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server, root) = server_with_history().await?;
+            std::fs::create_dir(root.join("own"))?;
+            std::fs::write(root.join("own/key.txt"), "before")?;
+            let mut session = session(&server, FILE_PERMISSIONS, &["secret/key.txt"]);
+
+            let handle = session
+                .open(
+                    1,
+                    "/own/key.txt".to_string(),
+                    OpenFlags::WRITE,
+                    FileAttributes::empty(),
+                )
+                .await?
+                .handle;
+            session
+                .write(2, handle.clone(), 0, b"edited".to_vec())
+                .await?;
+            std::fs::rename(root.join("own"), root.join("moved"))?;
+            std::os::unix::fs::symlink("secret", root.join("own"))?;
+            session.close(3, handle).await?;
+
+            let mut recorded = Vec::new();
+            for _ in 0..100 {
+                recorded.clear();
+                for revision in server.diff.list("own/key.txt").await? {
+                    recorded.extend(server.diff.get_content(revision.id).await?);
+                }
+                if !recorded.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+
+            assert!(!recorded.contains(&b"key".to_vec()), "{recorded:?}");
+            assert!(recorded.contains(&b"edited".to_vec()), "{recorded:?}");
+
+            Ok(())
+        })
     }
 }

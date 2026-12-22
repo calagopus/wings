@@ -70,8 +70,13 @@ pub async fn extract_rar(
 
         if let Some(total) = total {
             let mut entry_total = 0;
-            let archive = unrar::Archive::new(&archive_path).open_for_listing()?;
+
+            let archive = unrar::Archive::new(&archive_path).open_for_listing_split()?;
             for entry in archive.flatten() {
+                if entry.is_split_before() {
+                    continue;
+                }
+
                 entry_total += entry.unpacked_size;
             }
 

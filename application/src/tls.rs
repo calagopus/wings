@@ -15,7 +15,10 @@ pub async fn server_config(cert: &str, key: &str, ktls: bool) -> io::Result<Arc<
         let key = PrivateKeyDer::from_pem_file(&key)
             .map_err(|err| io::Error::other(format!("failed to read ssl key: {err}")))?;
 
-        let mut config = ServerConfig::builder()
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| io::Error::other(format!("failed to build ssl config: {err}")))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|err| io::Error::other(format!("failed to build ssl config: {err}")))?;
@@ -54,7 +57,8 @@ mod ktls {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
     pub async fn detect_ktls_support() -> Option<Arc<CompatibleCiphers>> {
-        let ciphers = match tokio::time::timeout(PROBE_TIMEOUT, CompatibleCiphers::new()).await {
+        let mut ciphers = match tokio::time::timeout(PROBE_TIMEOUT, CompatibleCiphers::new()).await
+        {
             Ok(Ok(ciphers)) => ciphers,
             Ok(Err(err)) => {
                 tracing::warn!("failed to probe kernel tls support: {:#?}", err);
@@ -68,10 +72,10 @@ mod ktls {
             }
         };
 
+        // ktls hands the kernel an iv rustls already used for its Finished record on TLS 1.2 AES-GCM
+        ciphers.tls12 = Default::default();
+
         let supported = [
-            ("TLS1.2 AES-GCM-128", ciphers.tls12.aes_gcm_128),
-            ("TLS1.2 AES-GCM-256", ciphers.tls12.aes_gcm_256),
-            ("TLS1.2 CHACHA20-POLY1305", ciphers.tls12.chacha20_poly1305),
             ("TLS1.3 AES-GCM-128", ciphers.tls13.aes_gcm_128),
             ("TLS1.3 AES-GCM-256", ciphers.tls13.aes_gcm_256),
             ("TLS1.3 CHACHA20-POLY1305", ciphers.tls13.chacha20_poly1305),

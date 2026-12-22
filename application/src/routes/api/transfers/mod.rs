@@ -462,6 +462,12 @@ mod post {
                                     );
                                 }
                             } else if field.name().is_some_and(|n| n.starts_with("backup-")) {
+                                if is_multiplex {
+                                    return Err(anyhow::anyhow!(
+                                        "multiplex streams cannot contain backups"
+                                    ));
+                                }
+
                                 backup_receiver.handle_field(&runtime, field)?;
                             }
                         }

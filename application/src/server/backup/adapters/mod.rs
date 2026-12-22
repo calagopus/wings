@@ -10,6 +10,7 @@ use crate::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 pub mod btrfs;
+pub mod btrfs_stream;
 pub mod ddup_bak;
 pub mod kopia;
 pub mod pbs;
@@ -35,21 +36,6 @@ fn is_configuration_missing(err: &anyhow::Error) -> bool {
                 reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::EXPECTATION_FAILED
             )
         })
-}
-
-/// A path spelled as a literal pattern for an external engine's glob syntax.
-fn glob_literal(path: &std::path::Path) -> String {
-    let path = path.to_string_lossy();
-    let mut literal = String::with_capacity(path.len());
-
-    for character in path.chars() {
-        if matches!(character, '*' | '?' | '[' | ']' | '\\') {
-            literal.push('\\');
-        }
-        literal.push(character);
-    }
-
-    literal
 }
 
 fn log_restoring(server: &crate::server::Server, path: &std::path::Path) {
@@ -475,19 +461,6 @@ mod tests {
 
             Ok(())
         })
-    }
-
-    // glob_literal
-    #[test]
-    fn glob_literal_escapes_every_metacharacter() {
-        assert_eq!(
-            glob_literal(std::path::Path::new("game/we*ird?/[x]\\y")),
-            "game/we\\*ird\\?/\\[x\\]\\\\y"
-        );
-        assert_eq!(
-            glob_literal(std::path::Path::new("plain/path.txt")),
-            "plain/path.txt"
-        );
     }
 
     // create_with_parent

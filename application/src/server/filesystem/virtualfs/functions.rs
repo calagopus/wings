@@ -184,6 +184,37 @@ impl IsIgnoredFn {
         }))
     }
 
+    /// This filter judging everything beneath `root` as if it sat beneath `onto`.
+    /// Paths already beneath `onto` are judged as they are, any other is skipped.
+    pub fn remapped(self, root: PathBuf, onto: PathBuf) -> Self {
+        let resolve = move |path: &Path| match path.strip_prefix(&root) {
+            Ok(rest) if rest.as_os_str().is_empty() => Some(onto.clone()),
+            Ok(rest) => Some(onto.join(rest)),
+            Err(_) => path.starts_with(&onto).then(|| path.to_path_buf()),
+        };
+        let (sync_filter, async_filter) = (self.clone(), self);
+        let (sync_resolve, async_resolve) = (resolve.clone(), resolve);
+
+        IsIgnoredFn::new(
+            move |file_type, path: PathBuf| match sync_resolve(&path) {
+                Some(resolved) => sync_filter(file_type, resolved).with_path(path),
+                None => IgnoreVerdict::Skip,
+            },
+            move |file_type, path: PathBuf| {
+                let (filter, resolved) = (async_filter.clone(), async_resolve(&path));
+
+                async move {
+                    match resolved {
+                        Some(resolved) => {
+                            filter.call_async(file_type, resolved).await.with_path(path)
+                        }
+                        None => IgnoreVerdict::Skip,
+                    }
+                }
+            },
+        )
+    }
+
     #[inline]
     fn from_sync(sync: Arc<IsIgnoredFnInner>) -> Self {
         Self {
@@ -437,5 +468,41 @@ mod tests {
                 expected
             );
         }
+    }
+
+    // IsIgnoredFn::remapped
+    #[test]
+    fn remapped_judges_the_real_path_and_keeps_the_requested_name() -> Result<(), anyhow::Error> {
+        let list =
+            crate::server::filesystem::ignore_list::IgnoreList::from_lines(["/secret/key.txt"])?;
+        let remapped =
+            IsIgnoredFn::from(list).remapped(PathBuf::from("peek"), PathBuf::from("secret"));
+
+        for (path, kept) in [
+            ("peek/key.txt", false),
+            ("peek/ok.txt", true),
+            ("secret/key.txt", false),
+            ("secret/ok.txt", true),
+            ("elsewhere/ok.txt", false),
+        ] {
+            let path = PathBuf::from(path);
+            let expected = kept.then(|| path.clone());
+
+            assert_eq!(
+                remapped(FileType::File, path.clone()).reachable(FileType::File),
+                expected,
+                "{}",
+                path.display()
+            );
+            assert_eq!(
+                tokio_test::block_on(remapped.call_async(FileType::File, path.clone()))
+                    .reachable(FileType::File),
+                expected,
+                "{}",
+                path.display()
+            );
+        }
+
+        Ok(())
     }
 }

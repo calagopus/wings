@@ -21,7 +21,7 @@ pub const TRASH_DIRECTORY: &str = ".trash";
 pub const PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_mins(5);
 
 const META_FILE: &str = "meta.json";
-const META_TEMPORARY_FILE: &str = "meta.json.tmp";
+const RESERVED_NAME_DIRECTORY: &str = "payload";
 const META_SIZE_CAP: usize = 64 * 1024;
 const MAX_RESTORATIONS: usize = 64;
 const RESTORATION_LIFETIME: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
@@ -61,6 +61,15 @@ impl TrashMeta {
     #[inline]
     pub fn file_type(&self) -> FileType {
         FileType::from_is_dir(self.directory)
+    }
+
+    fn is_valid(&self) -> bool {
+        crate::utils::is_single_component_file_name(&self.name)
+            && !self.path.is_empty()
+            && is_clean_path(&self.path)
+            && self.restorations.iter().all(|restoration| {
+                is_clean_path(&restoration.inner) && is_clean_path(&restoration.destination)
+            })
     }
 
     pub fn entry(&self, uuid: uuid::Uuid, disk_usage: &DiskUsage) -> TrashEntry {
@@ -150,6 +159,10 @@ pub fn inner_path(path: &str) -> Option<PathBuf> {
     Some(inner)
 }
 
+fn is_clean_path(path: &str) -> bool {
+    inner_path(path).is_some_and(|inner| inner == Path::new(path))
+}
+
 fn is_full_at(server: &crate::server::Server, usage: u64) -> bool {
     let limit = server.filesystem.disk_limit();
 
@@ -161,7 +174,13 @@ fn entry_directory(uuid: uuid::Uuid) -> PathBuf {
 }
 
 fn payload_path(uuid: uuid::Uuid, name: &str) -> PathBuf {
-    entry_directory(uuid).join(name)
+    let mut path = entry_directory(uuid);
+    if name == META_FILE {
+        path.push(RESERVED_NAME_DIRECTORY);
+    }
+    path.push(name);
+
+    path
 }
 
 #[inline]
@@ -532,10 +551,11 @@ impl TrashManager {
         let meta = self.get_visible(server, uuid, ignored).await?;
 
         let Some(name) = components.next() else {
-            let filesystem =
-                Self::payload_filesystem(server, &meta, payload_path(uuid, &meta.name), ignored);
+            let payload = payload_path(uuid, &meta.name);
+            let directory = payload.parent()?.to_path_buf();
+            let filesystem = Self::payload_filesystem(server, &meta, payload, ignored);
 
-            return Some((entry_directory(uuid), filesystem));
+            return Some((directory, filesystem));
         };
 
         if name.as_os_str() != meta.name.as_str() {
@@ -591,7 +611,15 @@ impl TrashManager {
                 .map_err(anyhow::Error::from)
                 .and_then(|content| serde_json::from_str::<TrashMeta>(&content).map_err(Into::into))
             {
-                Ok(meta) => meta,
+                Ok(meta) if meta.is_valid() => meta,
+                Ok(_) => {
+                    tracing::warn!(
+                        path = %filesystem.base_path.display(),
+                        entry = %uuid,
+                        "skipping trash entry with invalid metadata"
+                    );
+                    continue;
+                }
                 Err(err) => {
                     tracing::warn!(
                         path = %filesystem.base_path.display(),
@@ -666,6 +694,7 @@ impl TrashManager {
 
         let uuid = uuid::Uuid::new_v4();
         let entry_directory = entry_directory(uuid);
+        let payload_path = payload_path(uuid, &name);
         let meta = TrashMeta {
             path: path.to_string_lossy().as_ref().into(),
             name: name.as_str().into(),
@@ -676,11 +705,14 @@ impl TrashManager {
             restorations: Vec::new(),
         };
 
-        filesystem
-            .async_create_chowned_dir_all(&entry_directory, None)
-            .await?;
-
         let result = async {
+            filesystem
+                .async_create_chowned_dir_all(
+                    payload_path.parent().unwrap_or(&entry_directory),
+                    None,
+                )
+                .await?;
+
             let content = serde_json::to_vec(&meta)?;
             let meta_path = entry_directory.join(META_FILE);
             filesystem.async_write(&meta_path, &content).await?;
@@ -697,12 +729,16 @@ impl TrashManager {
                 );
             }
 
+            if filesystem
+                .async_symlink_metadata(&payload_path)
+                .await
+                .is_ok()
+            {
+                return Err(anyhow::anyhow!("trash entry payload already exists"));
+            }
+
             filesystem
-                .rename_path(
-                    &path,
-                    payload_path(uuid, &name),
-                    super::RenameParents::Require,
-                )
+                .rename_path(&path, &payload_path, super::RenameParents::Require)
                 .await?;
 
             Ok::<_, anyhow::Error>(())
@@ -725,10 +761,7 @@ impl TrashManager {
         if let Some(from_key) = from_key
             && let Err(err) = server
                 .diff
-                .rename_file(
-                    &from_key.to_string_lossy(),
-                    &payload_path(uuid, &name).to_string_lossy(),
-                )
+                .rename_file(&from_key.to_string_lossy(), &payload_path.to_string_lossy())
                 .await
         {
             tracing::error!("failed to rename file in diff storage: {:?}", err);
@@ -987,7 +1020,9 @@ impl TrashManager {
         };
 
         let filesystem = &server.filesystem;
-        let destination = Path::new(restoration.destination.as_str());
+        let destination = &filesystem
+            .async_canonicalize_parent(restoration.destination.as_str())
+            .await;
         let Ok(metadata) = filesystem.async_symlink_metadata(destination).await else {
             return Ok(ReturnOutcome::Unavailable);
         };
@@ -1086,7 +1121,7 @@ impl TrashManager {
 
         let entry_directory = entry_directory(uuid);
         let meta_path = entry_directory.join(META_FILE);
-        let temporary_path = entry_directory.join(META_TEMPORARY_FILE);
+        let temporary_path = entry_directory.join(format!("{META_FILE}.{uuid}.tmp"));
         let previous_size = filesystem
             .async_symlink_metadata(&meta_path)
             .await
@@ -2401,6 +2436,268 @@ mod tests {
                     .payload_holds_ignored(&server, world.uuid, &meta, &ignored)
                     .await
             );
+        });
+    }
+
+    async fn trash_path(server: &Server, path: &str) -> TrashEntry {
+        server
+            .filesystem
+            .trash
+            .trash(server, Path::new(path), TrashSource::Api)
+            .await
+            .unwrap()
+    }
+
+    async fn reload(server: &Server) {
+        server.filesystem.trash.clear().await;
+        server.filesystem.trash.load(&server.filesystem).await;
+    }
+
+    async fn restore_to(server: &Server, uuid: uuid::Uuid, target: &str) {
+        let outcome = server
+            .filesystem
+            .trash
+            .restore(server, uuid, Path::new(target), false)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, RestoreOutcome::Restored(_)), "{target}");
+    }
+
+    async fn read_virtual(server: &Server, path: &Path) -> Option<Vec<u8>> {
+        let (path, fs) = server
+            .filesystem
+            .trash
+            .resolve_virtual(server, path, &RequestIgnored::default())
+            .await?;
+
+        read_through(&fs, &path).await
+    }
+
+    #[test]
+    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    fn trashed_file_cannot_forge_entry_metadata() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+            let forged = br#"{"path":"notes.txt","name":"../../secret.cfg","directory":false,"size":1,"deleted":"2099-01-01T00:00:00Z","source":"api"}"#;
+            std::fs::write(root.join("secret.cfg"), b"secret").unwrap();
+            std::fs::write(root.join("meta.json"), forged).unwrap();
+
+            let entry = trash_path(&server, "meta.json").await;
+            reload(&server).await;
+
+            let entries = server.filesystem.trash.entries().await;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, entry.uuid);
+            assert_eq!(entries[0].1.name, "meta.json");
+            assert_eq!(entries[0].1.path, "meta.json");
+
+            restore_to(&server, entry.uuid, "loot.txt").await;
+            assert_eq!(std::fs::read(root.join("loot.txt")).unwrap(), forged);
+            assert_eq!(std::fs::read(root.join("secret.cfg")).unwrap(), b"secret");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    fn files_with_reserved_names_round_trip() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+
+            for name in ["meta.json", "meta.json.tmp", "payload"] {
+                std::fs::write(root.join(name), name).unwrap();
+                let entry = trash_path(&server, name).await;
+                assert!(!root.join(name).exists(), "{name}");
+                reload(&server).await;
+
+                let directory = PathBuf::from(entry.uuid.to_string());
+                let (path, fs) = server
+                    .filesystem
+                    .trash
+                    .resolve_virtual(&server, &directory, &RequestIgnored::default())
+                    .await
+                    .unwrap();
+                let listing = fs
+                    .async_read_dir_checked(
+                        &path,
+                        None,
+                        1,
+                        IsIgnoredFn::default(),
+                        crate::models::DirectorySortingMode::default(),
+                    )
+                    .await
+                    .unwrap();
+                let CheckedDirectoryListing::Listing(listing) = listing else {
+                    panic!("expected listing for {name}");
+                };
+                let names: Vec<_> = listing
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.to_string())
+                    .collect();
+                assert_eq!(names, [name]);
+                assert_eq!(
+                    read_virtual(&server, &directory.join(name)).await.unwrap(),
+                    name.as_bytes()
+                );
+
+                restore_to(&server, entry.uuid, name).await;
+                assert_eq!(
+                    std::fs::read(root.join(name)).unwrap(),
+                    name.as_bytes(),
+                    "{name}"
+                );
+                assert!(!root.join(".trash").join(directory).exists(), "{name}");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    fn directories_with_reserved_names_survive_a_partial_restore() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+
+            for name in ["meta.json", "meta.json.tmp"] {
+                std::fs::create_dir(root.join(name)).unwrap();
+                std::fs::write(root.join(name).join("one.txt"), b"one").unwrap();
+                std::fs::write(root.join(name).join("two.txt"), b"two").unwrap();
+                let entry = trash_path(&server, name).await;
+
+                let target = format!("restored-{name}.txt");
+                let outcome = server
+                    .filesystem
+                    .trash
+                    .restore_inner(
+                        &server,
+                        entry.uuid,
+                        Path::new("one.txt"),
+                        Path::new(&target),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(outcome, InnerRestoreOutcome::Restored(Some(_))),
+                    "{name}"
+                );
+                assert_eq!(std::fs::read(root.join(target)).unwrap(), b"one", "{name}");
+                reload(&server).await;
+
+                let meta = server.filesystem.trash.get(entry.uuid).await.expect(name);
+                assert_eq!(meta.name, name);
+                assert_eq!(meta.restorations.len(), 1, "{name}");
+                assert_eq!(meta.restorations[0].inner, "one.txt", "{name}");
+
+                let two = PathBuf::from(entry.uuid.to_string())
+                    .join(name)
+                    .join("two.txt");
+                assert_eq!(read_virtual(&server, &two).await.unwrap(), b"two", "{name}");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    fn load_rejects_metadata_with_unclean_paths() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+            std::fs::write(root.join("secret.cfg"), b"secret").unwrap();
+
+            let write_entry = |name: &str, path: &str, inner: &str, directory: bool| {
+                let uuid = uuid::Uuid::new_v4();
+                let entry_dir = root.join(".trash").join(uuid.to_string());
+                std::fs::create_dir_all(entry_dir.join("a")).unwrap();
+                std::fs::write(entry_dir.join("a/b"), b"x").unwrap();
+                std::fs::write(
+                    entry_dir.join("meta.json"),
+                    serde_json::to_vec(&TrashMeta {
+                        path: path.into(),
+                        name: name.into(),
+                        directory,
+                        size: 1,
+                        deleted: jiff::Timestamp::now(),
+                        source: TrashSource::Api,
+                        restorations: vec![TrashRestoration {
+                            id: uuid::Uuid::new_v4(),
+                            inner: inner.into(),
+                            destination: "c".into(),
+                            directory: false,
+                            restored_at: jiff::Timestamp::now(),
+                            dev: 0,
+                            ino: 0,
+                        }],
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+                uuid
+            };
+
+            for (name, path, inner, directory) in [
+                ("../../secret.cfg", "a", "c", false),
+                ("..", "a", "c", true),
+                ("", "a", "c", true),
+                ("a/b", "a", "c", false),
+                ("/etc", "a", "c", true),
+                ("a", "../x", "c", true),
+                ("a", "a/../b", "c", true),
+                ("a", "/abs", "c", true),
+                ("a", "", "c", true),
+                ("a", "a", "../x", true),
+                ("a", "a", "a/../b", true),
+                ("a", "a", "/abs", true),
+            ] {
+                write_entry(name, path, inner, directory);
+                reload(&server).await;
+
+                assert!(
+                    server.filesystem.trash.is_empty().await,
+                    "name {name:?}, path {path:?}, inner {inner:?}"
+                );
+                assert_eq!(std::fs::read(root.join("secret.cfg")).unwrap(), b"secret");
+            }
+
+            let clean = write_entry("a", "a", "c", true);
+            reload(&server).await;
+            let entries = server.filesystem.trash.entries().await;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, clean);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires filesystem syscalls the ci containers deny (eperm)"]
+    fn load_accepts_metadata_in_the_released_format() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+
+            for name in ["a.txt", "meta.json.tmp"] {
+                let uuid = uuid::Uuid::new_v4();
+                let entry_dir = root.join(".trash").join(uuid.to_string());
+                std::fs::create_dir_all(&entry_dir).unwrap();
+                std::fs::write(entry_dir.join(name), name).unwrap();
+                std::fs::write(
+                    entry_dir.join("meta.json"),
+                    format!(
+                        r#"{{"path":"config/{name}","name":"{name}","directory":false,"size":{},"deleted":"2026-12-01T00:00:00Z","source":"api"}}"#,
+                        name.len()
+                    ),
+                )
+                .unwrap();
+                reload(&server).await;
+
+                let meta = server.filesystem.trash.get(uuid).await.expect(name);
+                assert_eq!(meta.name, name);
+                assert_eq!(meta.path, format!("config/{name}"));
+
+                restore_to(&server, uuid, &meta.path).await;
+                assert_eq!(
+                    std::fs::read(root.join("config").join(name)).unwrap(),
+                    name.as_bytes(),
+                    "{name}"
+                );
+            }
         });
     }
 

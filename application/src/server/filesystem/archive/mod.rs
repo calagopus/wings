@@ -561,8 +561,19 @@ impl Archive {
     pub const MAX_HARD_LINK_ENTRIES: usize = 1_000_000;
     pub const MAX_HARD_LINK_PATH_BYTES: usize = 128 * 1024 * 1024;
 
-    pub async fn open(server: crate::server::Server, path: PathBuf) -> Result<Self, anyhow::Error> {
-        let mut file = server.filesystem.async_open(&path).await?;
+    /// Opens the archive at `resolved`, the canonical form of `path` that was judged.
+    pub async fn open(
+        server: crate::server::Server,
+        path: PathBuf,
+        resolved: PathBuf,
+    ) -> Result<Self, anyhow::Error> {
+        let file = tokio::task::spawn_blocking({
+            let server = server.clone();
+
+            move || server.filesystem.open_resolved(&resolved)
+        })
+        .await??;
+        let mut file = tokio::fs::File::from_std(file);
 
         let mut header = Vec::with_capacity(512);
         (&mut file).take(512).read_to_end(&mut header).await?;

@@ -247,7 +247,12 @@ mod tests {
         }
 
         async fn extract(&self) -> Result<PathBuf, anyhow::Error> {
-            let archive = Archive::open(self.server.clone(), PathBuf::from("input.tar")).await?;
+            let archive = Archive::open(
+                self.server.clone(),
+                PathBuf::from("input.tar"),
+                PathBuf::from("input.tar"),
+            )
+            .await?;
             let (destination, filesystem) = self
                 .server
                 .filesystem

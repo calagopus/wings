@@ -356,7 +356,8 @@ impl VirtualSevenZipArchive {
         let mut entries = Vec::new();
 
         for (i, entry) in archive.files.iter().enumerate() {
-            let name = match Path::new(entry.name()).strip_prefix(path) {
+            let entry_path = Path::new(entry.name());
+            let name = match entry_path.strip_prefix(path) {
                 Ok(name) => name,
                 Err(_) => continue,
             };
@@ -367,7 +368,7 @@ impl VirtualSevenZipArchive {
 
             if (is_ignored)(
                 Self::seven_zip_entry_to_file_type(entry),
-                name.to_path_buf(),
+                entry_path.to_path_buf(),
             )
             .keep()
             .is_none()
@@ -1402,13 +1403,15 @@ impl VirtualReadableFilesystem for VirtualSevenZipArchive {
                         if relative.components().count() == 0 {
                             continue;
                         }
-                        let Some(relative) = (is_ignored)(
+                        if (is_ignored)(
                             VirtualSevenZipArchive::seven_zip_entry_to_file_type(entry),
-                            relative,
+                            PathBuf::from(entry.name()),
                         )
-                        .keep() else {
+                        .keep()
+                        .is_none()
+                        {
                             continue;
-                        };
+                        }
                         entries.push((relative, i));
                     }
                     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));

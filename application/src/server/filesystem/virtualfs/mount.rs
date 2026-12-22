@@ -105,6 +105,9 @@ impl VirtualReadableFilesystem for VirtualMountFilesystem {
     fn is_writable(&self) -> bool {
         self.inner.is_writable
     }
+    fn as_virtual_cap(&self) -> Option<&super::cap::VirtualCapFilesystem> {
+        Some(&self.inner)
+    }
 
     fn backing_server(&self) -> &crate::server::Server {
         &self.inner.server

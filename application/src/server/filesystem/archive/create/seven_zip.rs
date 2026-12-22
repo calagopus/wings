@@ -83,7 +83,7 @@ pub async fn create_7z<W: Write + Seek + Send + 'static>(
                     }
                     progress.increment_bytes(metadata.len());
                 } else if metadata.is_file() {
-                    let file = filesystem.open(path)?;
+                    let file = filesystem.open_resolved(path)?;
                     let reader = progress.counting_reader(file);
                     let reader = FixedReader::new_with_fixed_bytes(reader, metadata.len() as usize);
 

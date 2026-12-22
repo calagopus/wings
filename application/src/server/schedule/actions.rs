@@ -8,7 +8,7 @@ use crate::{
             cap::FileType,
             patch::{Patch, PatchError},
             trash::TrashSource,
-            virtualfs::{AsyncWritableFileStream, IsIgnoredFn},
+            virtualfs::{AsyncWritableFileStream, IsIgnoredFn, resolve_copy_source},
         },
     },
 };
@@ -1313,15 +1313,9 @@ impl ScheduleAction {
                     server.filesystem.resolve_readable_fs(server, parent).await;
                 let path = root.join(file_name);
 
-                let metadata = match filesystem.async_metadata(&path).await {
-                    Ok(metadata) => {
-                        if !metadata.file_type.is_file() {
-                            return Err("file not found".into());
-                        } else {
-                            metadata
-                        }
-                    }
-                    Err(_) => {
+                let (metadata, path) = match resolve_copy_source(&*filesystem, &path).await {
+                    Ok((metadata, source)) if metadata.file_type.is_file() => (metadata, source),
+                    _ => {
                         return Err("file not found".into());
                     }
                 };
@@ -1462,6 +1456,11 @@ impl ScheduleAction {
                     };
 
                     let ignored = RequestIgnored::default();
+                    let source = if filesystem.is_primary_server_fs() {
+                        server.filesystem.async_canonicalize_parent(&source).await
+                    } else {
+                        source
+                    };
                     if filesystem.is_primary_server_fs()
                         && (ignored
                             .is_ignored_resolved_parent(server, &source, metadata.file_type)
@@ -1545,27 +1544,42 @@ impl ScheduleAction {
                         continue;
                     }
 
-                    let from_metadata = match filesystem.async_metadata(&from).await {
+                    let from_metadata = match filesystem.async_symlink_metadata(&from).await {
                         Ok(metadata) => metadata,
                         Err(_) => continue,
                     };
 
+                    let ignored = RequestIgnored::default();
+                    let (from, to) = if filesystem.is_primary_server_fs() {
+                        if ignored
+                            .is_ignored(server, &to, from_metadata.file_type)
+                            .await
+                        {
+                            continue;
+                        }
+
+                        (
+                            server.filesystem.async_canonicalize_parent(&from).await,
+                            server.filesystem.async_canonicalize_parent(&to).await,
+                        )
+                    } else {
+                        (from, to)
+                    };
+
                     if filesystem.async_metadata(&to).await.is_ok()
                         || (filesystem.is_primary_server_fs()
-                            && (server
-                                .filesystem
-                                .async_is_ignored(&from, from_metadata.file_type)
+                            && (ignored
+                                .is_ignored_resolved_parent(server, &from, from_metadata.file_type)
                                 .await
-                                || server
-                                    .filesystem
-                                    .async_is_ignored(&to, from_metadata.file_type)
+                                || ignored
+                                    .is_ignored_resolved(server, &to, from_metadata.file_type)
                                     .await))
                     {
                         continue;
                     }
 
                     let holds_ignored = if filesystem.is_primary_server_fs() {
-                        RequestIgnored::default()
+                        ignored
                             .contains_ignored(server, from_metadata.file_type, &from, &[&from, &to])
                             .await
                     } else {
@@ -1786,10 +1800,18 @@ impl ScheduleAction {
 
                 let source = root.join(file);
 
-                if server
+                let source_type = server.filesystem.probe_file_type(&source).await;
+                let resolved_source = server
                     .filesystem
-                    .async_is_ignored(&source, server.filesystem.probe_file_type(&source).await)
+                    .async_canonicalize(&source)
                     .await
+                    .unwrap_or_else(|_| source.clone());
+
+                let ignored = RequestIgnored::default();
+                if ignored.is_ignored(server, &source, source_type).await
+                    || ignored
+                        .is_ignored(server, &resolved_source, source_type)
+                        .await
                 {
                     return Err("file not found".into());
                 }
@@ -1797,6 +1819,7 @@ impl ScheduleAction {
                 let archive = match crate::server::filesystem::archive::Archive::open(
                     server.clone(),
                     source.clone(),
+                    resolved_source,
                 )
                 .await
                 {
@@ -2192,5 +2215,108 @@ impl ScheduleAction {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::server::{Server, schedule::ScheduleExecutionContext};
+
+    fn raw(value: &str) -> ScheduleDynamicParameter {
+        ScheduleDynamicParameter::Raw(value.into())
+    }
+
+    fn holders(dir: &Path, needle: &[u8]) -> Result<Vec<PathBuf>, anyhow::Error> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+
+            if file_type.is_dir() {
+                found.extend(holders(&entry.path(), needle)?);
+            } else if file_type.is_file()
+                && std::fs::read(entry.path())?
+                    .windows(needle.len())
+                    .any(|window| window == needle)
+            {
+                found.push(entry.path());
+            }
+        }
+
+        Ok(found)
+    }
+
+    // ScheduleAction::execute
+    #[test]
+    fn file_actions_cannot_take_denied_files_through_a_symlinked_directory()
+    -> Result<(), anyhow::Error> {
+        let actions: [(&str, fn(&str) -> ScheduleAction); 4] = [
+            ("copy", |file| ScheduleAction::CopyFile {
+                ignore_failure: false,
+                foreground: true,
+                file: raw(file),
+                destination: raw("copied.txt"),
+            }),
+            ("rename", |file| ScheduleAction::RenameFiles {
+                ignore_failure: false,
+                root: raw("/"),
+                files: vec![crate::models::RenameFile {
+                    from: file.into(),
+                    to: "renamed.txt".into(),
+                }],
+            }),
+            ("compress", |file| ScheduleAction::CompressFiles {
+                ignore_failure: false,
+                foreground: true,
+                root: raw("/"),
+                files: vec![file.into()],
+                format: ArchiveFormat::Tar,
+                name: raw("out.tar"),
+            }),
+            ("decompress", |file| ScheduleAction::DecompressFile {
+                ignore_failure: false,
+                foreground: true,
+                root: raw("/"),
+                file: raw(file),
+            }),
+        ];
+
+        tokio_test::block_on(async {
+            for (name, action) in actions {
+                let (_temp, server) = Server::mock_in_tempdir().await;
+                let root = server.filesystem.base_path.to_path_buf();
+                std::fs::create_dir(root.join("secret"))?;
+                std::fs::write(root.join("secret/key.txt"), "denied contents")?;
+                std::fs::write(root.join("secret/ok.txt"), "allowed contents")?;
+                std::os::unix::fs::symlink("secret", root.join("peek"))?;
+                server.filesystem.update_ignored(&["/secret/key.txt"]).await;
+                let mut context = ScheduleExecutionContext::new(uuid::Uuid::new_v4());
+
+                // some actions skip a denied file instead of failing
+                action("peek/key.txt")
+                    .execute(&server.app_state, &server, &mut context)
+                    .await
+                    .ok();
+                assert_eq!(
+                    holders(&root, b"denied contents")?,
+                    [root.join("secret/key.txt")],
+                    "{name}"
+                );
+
+                action("peek/ok.txt")
+                    .execute(&server.app_state, &server, &mut context)
+                    .await
+                    .map_err(|err| anyhow::anyhow!("{name}: {err}"))?;
+                assert!(
+                    holders(&root, b"allowed contents")?
+                        .iter()
+                        .any(|path| *path != root.join("secret/ok.txt")),
+                    "{name}"
+                );
+            }
+
+            Ok(())
+        })
     }
 }

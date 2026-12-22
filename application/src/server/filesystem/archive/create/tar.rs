@@ -112,7 +112,7 @@ pub async fn create_tar<W: Write + Send + 'static>(
                     relative,
                     path,
                     metadata,
-                    || filesystem.open(path),
+                    || filesystem.open_resolved(path),
                     crate::BUFFER_SIZE,
                 )
             },

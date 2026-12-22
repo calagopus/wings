@@ -251,6 +251,26 @@ impl ResticBackup {
         Self::std_command(config, configuration).into()
     }
 
+    // restic trims every line, expands `$` and then matches it as a glob, without decoding it
+    fn exclude_file_line(path: &Path) -> Vec<u8> {
+        let mut line = Vec::new();
+
+        for &byte in path.as_os_str().as_encoded_bytes() {
+            match byte {
+                b'*' | b'?' | b'[' | b']' | b'\\' => line.extend([b'\\', byte]),
+                b'$' => line.extend(b"$$"),
+                // a class that only a newline is left to match
+                b'\n' => line.extend("[^\u{1}-\t\u{b}-\u{10ffff}]".as_bytes()),
+                _ => line.push(byte),
+            }
+        }
+
+        // shields trailing whitespace from the trimming, restic drops the slash itself
+        line.extend(b"/\n");
+
+        line
+    }
+
     // restic's own lock acquisition fails both sides when an exclusive and a shared lock
     // are requested at the same time, so operations on one repository are ordered here,
     // shared for backups and stats, exclusive for forget and prune
@@ -445,58 +465,36 @@ impl BackupCreateExt for ResticBackup {
         progress: crate::server::filesystem::archive::create::ArchiveProgress,
         total: Arc<AtomicU64>,
         ignore: crate::server::filesystem::ignore_list::IgnoreList,
-        ignore_raw: compact_str::CompactString,
+        _ignore_raw: compact_str::CompactString,
     ) -> Result<RawServerBackup, anyhow::Error> {
-        // restic has no re-includes, so a list that needs them is handed the exact
-        // entries to leave out instead; a plain list keeps restic's own matching,
-        // which also covers files created while the backup runs
-        let base_path = super::glob_literal(&server.filesystem.base_path);
-        let mut excluded_paths: Vec<std::ffi::OsString> = Vec::new();
-        let _exclude_file = if ignore.has_reincludes() {
-            let filesystem = server.filesystem.clone();
-            let frontier =
-                tokio::task::spawn_blocking(move || ignore.exclusion_frontier(&filesystem))
-                    .await??;
-            if frontier.len() > super::EXCLUSION_FRONTIER_WARN {
-                tracing::warn!(
-                    server = %server.uuid,
-                    "restic backup {} excludes {} entries one by one, expect a slow scan",
-                    uuid,
-                    frontier.len()
-                );
-            }
+        // restic's own matcher takes exponential time on repeated `**`, so it is always handed
+        // the exact entries to leave out
+        let filesystem = server.filesystem.clone();
+        let frontier =
+            tokio::task::spawn_blocking(move || ignore.exclusion_frontier(&filesystem)).await??;
+        if frontier.len() > super::EXCLUSION_FRONTIER_WARN {
+            tracing::warn!(
+                server = %server.uuid,
+                "restic backup {} excludes {} entries one by one, expect a slow scan",
+                uuid,
+                frontier.len()
+            );
+        }
 
-            let mut contents = String::new();
-            for path in frontier {
-                contents.push_str(&base_path);
-                contents.push('/');
-                contents.push_str(&super::glob_literal(&path));
-                contents.push('\n');
-            }
+        let mut contents = Vec::new();
+        for path in frontier {
+            contents.extend(Self::exclude_file_line(
+                &server.filesystem.base_path.join(path),
+            ));
+        }
 
-            let mut exclude_file = tempfile::NamedTempFile::new_in(
-                server
-                    .app_state
-                    .config
-                    .resolve_as_path(|cfg| &cfg.system.tmp_directory),
-            )?;
-            exclude_file.write_all(contents.as_bytes())?;
-
-            excluded_paths.push("--exclude-file".into());
-            excluded_paths.push(exclude_file.path().into());
-
-            Some(exclude_file)
-        } else {
-            for line in ignore_raw.lines() {
-                excluded_paths.push("--exclude".into());
-                excluded_paths.push(match line.strip_prefix('/') {
-                    Some(anchored) => format!("{base_path}/{anchored}").into(),
-                    None => line.into(),
-                });
-            }
-
-            None
-        };
+        let mut exclude_file = tempfile::NamedTempFile::new_in(
+            server
+                .app_state
+                .config
+                .resolve_as_path(|cfg| &cfg.system.tmp_directory),
+        )?;
+        exclude_file.write_all(&contents)?;
 
         let configuration = if tokio::fs::metadata(
             server
@@ -549,7 +547,8 @@ impl BackupCreateExt for ResticBackup {
                 .arg(format!("{}s", configuration.retry_lock_seconds))
                 .arg("backup")
                 .arg(&server.filesystem.base_path)
-                .args(&excluded_paths)
+                .arg("--exclude-file")
+                .arg(exclude_file.path())
                 .arg("--tag")
                 .arg(uuid.to_string())
                 .arg("--group-by")
@@ -2734,6 +2733,38 @@ mod tests {
                 .map(|(k, v)| ((*k).into(), (*v).into()))
                 .collect(),
             source,
+        }
+    }
+
+    // ResticBackup::exclude_file_line
+    #[cfg(unix)]
+    #[test]
+    fn exclude_file_lines_spell_every_name_literally() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let newline = "[^\u{1}-\t\u{b}-\u{10ffff}]";
+
+        for (path, expected) in [
+            (&b"/srv/plain.txt"[..], b"/srv/plain.txt/\n".to_vec()),
+            (
+                b"/srv/we*ird?/[x]\\y",
+                b"/srv/we\\*ird\\?/\\[x\\]\\\\y/\n".to_vec(),
+            ),
+            (b"/srv/$HOME/${A}$$", b"/srv/$$HOME/$${A}$$$$/\n".to_vec()),
+            (b"/srv/ name \t\r", b"/srv/ name \t\r/\n".to_vec()),
+            (b"/srv/\xff\xe2\x82", b"/srv/\xff\xe2\x82/\n".to_vec()),
+            (
+                b"/srv/x\n!secret.key",
+                format!("/srv/x{newline}!secret.key/\n").into_bytes(),
+            ),
+            (b"/srv/x\n", format!("/srv/x{newline}/\n").into_bytes()),
+        ] {
+            assert_eq!(
+                ResticBackup::exclude_file_line(Path::new(std::ffi::OsStr::from_bytes(path))),
+                expected,
+                "{}",
+                path.escape_ascii()
+            );
         }
     }
 

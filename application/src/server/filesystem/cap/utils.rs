@@ -205,10 +205,32 @@ impl ReadDir {
     pub fn next(&mut self) -> Option<std::io::Result<cap_std::fs::DirEntry>> {
         self.0.next()
     }
+}
 
-    pub fn next_entry(&mut self) -> Option<std::io::Result<(FileType, String)>> {
-        Some(self.next()?.map(|entry| name_and_type(&entry)))
+impl From<ReadDir> for AsyncReadDir {
+    fn from(ReadDir(read_dir): ReadDir) -> Self {
+        Self(Some(read_dir), Some(VecDeque::with_capacity(128)))
     }
+}
+
+fn read_entry_dir(entry: &cap_std::fs::DirEntry) -> Result<ReadDir, std::io::Error> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .maybe_dir(true);
+    #[cfg(target_os = "linux")]
+    {
+        use cap_std::fs::OpenOptionsExt;
+
+        options.custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32);
+    }
+
+    let dir = entry.open_with(&options)?.into_std();
+
+    Ok(ReadDir(cap_std::fs::Dir::from_std_file(dir).entries()?))
 }
 
 pub fn name_and_type(entry: &cap_std::fs::DirEntry) -> (FileType, String) {
@@ -223,7 +245,7 @@ pub fn name_and_type(entry: &cap_std::fs::DirEntry) -> (FileType, String) {
 
 #[cfg_attr(windows, allow(clippy::large_enum_variant))]
 enum StatSource {
-    Entry(cap_std::fs::DirEntry),
+    Entry(Arc<cap_std::fs::DirEntry>),
     Path(super::CapFilesystem),
 }
 
@@ -255,10 +277,18 @@ impl WalkEntry {
     }
 
     /// Opens the entry for reading relative to the directory it was listed from,
-    /// which skips resolving the whole path from the sandbox root again.
+    /// which skips resolving the whole path from the sandbox root again and refuses
+    /// a symlink that took its place since.
     pub fn open(&self) -> Result<std::fs::File, std::io::Error> {
         match &self.source {
-            StatSource::Entry(entry) => Ok(entry.open()?.into_std()),
+            StatSource::Entry(entry) => {
+                use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+
+                let mut options = cap_std::fs::OpenOptions::new();
+                options.read(true).follow(FollowSymlinks::No);
+
+                Ok(entry.open_with(&options)?.into_std())
+            }
             StatSource::Path(cap_filesystem) => cap_filesystem.open(&self.path),
         }
     }
@@ -323,13 +353,21 @@ impl AsyncWalkDir {
     ) -> Result<Self, std::io::Error> {
         let read_dir = cap_filesystem.async_read_dir(&path).await?;
 
-        Ok(Self {
+        Ok(Self::from_read_dir(cap_filesystem, path, read_dir))
+    }
+
+    pub(super) fn from_read_dir(
+        cap_filesystem: super::CapFilesystem,
+        path: PathBuf,
+        read_dir: AsyncReadDir,
+    ) -> Self {
+        Self {
             cap_filesystem,
             stack: vec![(path, read_dir, true)],
             is_ignored: IsIgnoredFn::default(),
             reversed: false,
             inline_dirs: false,
-        })
+        }
     }
 
     pub fn with_is_ignored(mut self, is_ignored: IsIgnoredFn) -> Self {
@@ -370,9 +408,18 @@ impl AsyncWalkDir {
                         continue 'stack;
                     };
 
+                    let entry = Arc::new(entry);
+
                     if file_type.is_dir() {
-                        match self.cap_filesystem.async_read_dir(&full_path).await {
-                            Ok(dir) => self.stack.push((full_path.clone(), dir, kept)),
+                        let dir = tokio::task::spawn_blocking({
+                            let entry = Arc::clone(&entry);
+
+                            move || read_entry_dir(&entry)
+                        })
+                        .await;
+
+                        match dir.map_err(std::io::Error::from).flatten() {
+                            Ok(dir) => self.stack.push((full_path.clone(), dir.into(), kept)),
                             Err(err) => return Some(Err(err)),
                         };
 
@@ -540,12 +587,20 @@ impl WalkDir {
     ) -> Result<Self, std::io::Error> {
         let read_dir = cap_filesystem.read_dir(&path)?;
 
-        Ok(Self {
+        Ok(Self::from_read_dir(cap_filesystem, path, read_dir))
+    }
+
+    pub(super) fn from_read_dir(
+        cap_filesystem: super::CapFilesystem,
+        path: PathBuf,
+        read_dir: ReadDir,
+    ) -> Self {
+        Self {
             cap_filesystem,
             stack: vec![(path, read_dir, true)],
             is_ignored: IsIgnoredFn::default(),
             reversed: false,
-        })
+        }
     }
 
     pub fn with_is_ignored(mut self, is_ignored: IsIgnoredFn) -> Self {
@@ -579,7 +634,7 @@ impl WalkDir {
                     };
 
                     if file_type.is_dir() {
-                        match self.cap_filesystem.read_dir(&full_path) {
+                        match read_entry_dir(&entry) {
                             Ok(dir) => self.stack.push((full_path.clone(), dir, kept)),
                             Err(err) => return Some(Err(err)),
                         };
@@ -594,7 +649,7 @@ impl WalkDir {
                     return Some(Ok(WalkEntry {
                         path: full_path,
                         file_type,
-                        source: StatSource::Entry(entry),
+                        source: StatSource::Entry(Arc::new(entry)),
                     }));
                 }
                 Some(Err(err)) => {
@@ -756,7 +811,6 @@ impl WalkDir {
         let (root, root_read_dir, _) = self.stack.pop().expect("stack holds the root");
         let pool = crate::threading::build_pool(threads)?;
         let context = ParallelWalkContext {
-            cap_filesystem: self.cap_filesystem.clone(),
             is_ignored: self.is_ignored.clone(),
             filter,
             func,
@@ -765,7 +819,7 @@ impl WalkDir {
         };
 
         pool.in_place_scope(|scope| {
-            parallel_walk_visit(scope, &context, root, Some(root_read_dir));
+            parallel_walk_visit(scope, &context, root, root_read_dir);
         });
 
         if let Some(err) = context.error.take() {
@@ -777,7 +831,6 @@ impl WalkDir {
 }
 
 struct ParallelWalkContext<F> {
-    cap_filesystem: super::CapFilesystem,
     is_ignored: IsIgnoredFn,
     filter: Option<DirectoryWalkFilterFn>,
     func: Arc<F>,
@@ -804,7 +857,7 @@ fn parallel_walk_visit<'scope, F>(
     scope: &rayon::Scope<'scope>,
     context: &'scope ParallelWalkContext<F>,
     path: PathBuf,
-    read_dir: Option<ReadDir>,
+    mut read_dir: ReadDir,
 ) where
     F: Fn(WalkEntry) -> Result<(), anyhow::Error> + Send + Sync + 'static,
 {
@@ -812,13 +865,6 @@ fn parallel_walk_visit<'scope, F>(
         return;
     }
 
-    let mut read_dir = match read_dir {
-        Some(read_dir) => read_dir,
-        None => match context.cap_filesystem.read_dir(&path) {
-            Ok(read_dir) => read_dir,
-            Err(err) => return context.error.fail(err.into()),
-        },
-    };
     let queue_limit = crate::threading::WALK_BATCHES_IN_FLIGHT;
     let mut batch = Vec::with_capacity(crate::threading::WALK_BATCH_SIZE);
 
@@ -843,9 +889,24 @@ fn parallel_walk_visit<'scope, F>(
             continue;
         };
 
+        let entry = Arc::new(entry);
+
         if file_type.is_dir() {
             let child = full_path.clone();
-            scope.spawn(move |scope| parallel_walk_visit(scope, context, child, None));
+            let entry = Arc::clone(&entry);
+            scope.spawn(move |scope| {
+                if context.error.stopped() {
+                    return;
+                }
+
+                match read_entry_dir(&entry) {
+                    Ok(read_dir) => {
+                        drop(entry);
+                        parallel_walk_visit(scope, context, child, read_dir);
+                    }
+                    Err(err) => context.error.fail(err.into()),
+                }
+            });
         }
 
         if !kept {
@@ -884,5 +945,128 @@ fn parallel_walk_visit<'scope, F>(
 
     if !batch.is_empty() {
         context.process_batch(batch);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::server::filesystem::cap::CapFilesystem;
+    use parking_lot::Mutex;
+    use std::path::Path;
+
+    fn swappable_tree() -> Result<(tempfile::TempDir, CapFilesystem), anyhow::Error> {
+        let temp = tempfile::tempdir()?;
+        for dir in ["tree/a", "tree/b", "secret"] {
+            std::fs::create_dir_all(temp.path().join(dir))?;
+        }
+        std::fs::write(temp.path().join("tree/a/own.txt"), "own")?;
+        std::fs::write(temp.path().join("tree/b/own.txt"), "own")?;
+        std::fs::write(temp.path().join("secret/key.txt"), "key")?;
+        let filesystem = tokio_test::block_on(CapFilesystem::new(temp.path()))?;
+
+        Ok((temp, filesystem))
+    }
+
+    fn swap_for_secret(root: &Path, dir: &Path) -> std::io::Result<()> {
+        std::fs::rename(root.join(dir), root.join("moved"))?;
+        std::os::unix::fs::symlink("../secret", root.join(dir))
+    }
+
+    fn sibling(first: &Path) -> &'static Path {
+        if first.starts_with("tree/a") {
+            Path::new("tree/b")
+        } else {
+            Path::new("tree/a")
+        }
+    }
+
+    fn assert_secret_unseen(seen: &[PathBuf], kept: &Path) {
+        assert!(
+            !seen.iter().any(|path| path.ends_with("key.txt")),
+            "{seen:?}"
+        );
+        assert!(seen.contains(&kept.join("own.txt")), "{seen:?}");
+    }
+
+    // WalkDir::next_entry
+    #[test]
+    fn walk_dir_does_not_follow_a_directory_swapped_for_a_symlink() -> Result<(), anyhow::Error> {
+        let (temp, filesystem) = swappable_tree()?;
+        let mut walk = filesystem.walk_dir("tree")?;
+
+        let first = walk.next_entry().expect("tree is empty")?.path;
+        swap_for_secret(temp.path(), sibling(&first))?;
+
+        let mut seen = vec![first.clone()];
+        while let Some(entry) = walk.next_entry() {
+            seen.extend(entry.ok().map(|entry| entry.path));
+        }
+        assert_secret_unseen(&seen, &first);
+
+        Ok(())
+    }
+
+    // AsyncWalkDir::next_entry
+    #[test]
+    fn async_walk_dir_does_not_follow_a_directory_swapped_for_a_symlink()
+    -> Result<(), anyhow::Error> {
+        let (temp, filesystem) = swappable_tree()?;
+
+        tokio_test::block_on(async {
+            let mut walk = filesystem.async_walk_dir("tree").await?;
+
+            let first = walk.next_entry().await.expect("tree is empty")?.path;
+            swap_for_secret(temp.path(), sibling(&first))?;
+
+            let mut seen = vec![first.clone()];
+            while let Some(entry) = walk.next_entry().await {
+                seen.extend(entry.ok().map(|entry| entry.path));
+            }
+            assert_secret_unseen(&seen, &first);
+
+            Ok(())
+        })
+    }
+
+    // WalkDir::run_parallel
+    #[test]
+    fn run_parallel_does_not_follow_a_directory_swapped_for_a_symlink() -> Result<(), anyhow::Error>
+    {
+        let (temp, filesystem) = swappable_tree()?;
+        let root = temp.path().to_path_buf();
+        let filter = DirectoryWalkFilterFn::from(move |_: FileType, path: &Path| {
+            if path == Path::new("tree/b") {
+                swap_for_secret(&root, path).expect("failed to swap directory");
+            }
+            true
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+
+        // refusing the swapped directory may surface as an error
+        filesystem
+            .walk_dir("tree")?
+            .run_parallel(
+                1,
+                Some(filter),
+                Arc::new({
+                    let seen = Arc::clone(&seen);
+                    move |entry: WalkEntry| {
+                        seen.lock().push(entry.path);
+                        Ok(())
+                    }
+                }),
+            )
+            .ok();
+
+        let seen = seen.lock();
+        assert!(temp.path().join("moved").exists());
+        assert!(
+            !seen.iter().any(|path| path.ends_with("key.txt")),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|path| path.starts_with("tree")), "{seen:?}");
+
+        Ok(())
     }
 }

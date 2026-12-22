@@ -1,6 +1,7 @@
 use super::{
     crypt::{CryptConfig, IV_SIZE, TAG_SIZE},
     error::PbsError,
+    manifest::{CryptMode, FileInfo},
 };
 use sha2::{Digest, Sha256};
 
@@ -160,12 +161,37 @@ pub fn decode_blob(raw: &[u8], crypt: Option<&CryptConfig>) -> Result<Vec<u8>, P
     decode_blob_inner(raw, crypt).map(|(plaintext, _)| plaintext)
 }
 
+fn check_crypt_mode(crypt_mode: CryptMode, encrypted: bool) -> Result<(), PbsError> {
+    if crypt_mode == CryptMode::Encrypt && !encrypted {
+        return Err(PbsError::Crypt(
+            "data is not encrypted, but the manifest requires encryption".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn decode_verified_blob(
+    raw: &[u8],
+    file: &FileInfo,
+    crypt: Option<&CryptConfig>,
+) -> Result<Vec<u8>, PbsError> {
+    file.verify(raw.len() as u64, &sha256(raw))?;
+
+    let (plaintext, encrypted) = decode_blob_inner(raw, crypt)?;
+    check_crypt_mode(file.crypt_mode, encrypted)?;
+
+    Ok(plaintext)
+}
+
 pub fn decode_chunk(
     raw: &[u8],
     digest: &[u8; 32],
+    crypt_mode: CryptMode,
     crypt: Option<&CryptConfig>,
 ) -> Result<Vec<u8>, PbsError> {
     let (plaintext, encrypted) = decode_blob_inner(raw, crypt)?;
+    check_crypt_mode(crypt_mode, encrypted)?;
 
     let actual = if encrypted {
         EncodedBlob::digest(&plaintext, crypt)
@@ -279,10 +305,19 @@ mod tests {
         assert_eq!(blob.digest, crypt.compute_digest(&plaintext));
         assert_ne!(blob.digest, sha256(&plaintext));
         assert_eq!(
-            decode_chunk(&blob.data, &blob.digest, Some(&crypt)).expect("chunk should decode"),
+            decode_chunk(&blob.data, &blob.digest, CryptMode::Encrypt, Some(&crypt))
+                .expect("chunk should decode"),
             plaintext
         );
-        assert!(decode_chunk(&blob.data, &sha256(&plaintext), Some(&crypt)).is_err());
+        assert!(
+            decode_chunk(
+                &blob.data,
+                &sha256(&plaintext),
+                CryptMode::Encrypt,
+                Some(&crypt)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -292,10 +327,23 @@ mod tests {
         let blob = EncodedBlob::encode(&plaintext, None).expect("blob should encode");
 
         assert_eq!(
-            decode_chunk(&blob.data, &sha256(&plaintext), Some(&crypt))
-                .expect("chunk should decode"),
+            decode_chunk(
+                &blob.data,
+                &sha256(&plaintext),
+                CryptMode::None,
+                Some(&crypt)
+            )
+            .expect("chunk should decode"),
             plaintext
         );
-        assert!(decode_chunk(&blob.data, &crypt.compute_digest(&plaintext), Some(&crypt)).is_err());
+        assert!(
+            decode_chunk(
+                &blob.data,
+                &crypt.compute_digest(&plaintext),
+                CryptMode::None,
+                Some(&crypt)
+            )
+            .is_err()
+        );
     }
 }

@@ -76,6 +76,12 @@ mod post {
                 None => PathBuf::from(meta.path.as_str()),
             };
 
+            if ignored.is_ignored(&server, &target, meta.file_type()).await {
+                continue;
+            }
+
+            let target = server.filesystem.async_canonicalize_parent(&target).await;
+
             if ignored
                 .is_ignored_resolved(&server, &target, meta.file_type())
                 .await

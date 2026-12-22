@@ -134,7 +134,7 @@ impl VirtualCapFilesystem {
         file_type: FileType,
         path: impl Into<PathBuf>,
     ) -> Result<PathBuf, anyhow::Error> {
-        let path = path.into();
+        let path = self.inner.relative_path(&path.into());
         let Some(is_ignored) = &self.is_ignored else {
             return Ok(path);
         };
@@ -150,7 +150,7 @@ impl VirtualCapFilesystem {
         file_type: FileType,
         path: impl Into<PathBuf>,
     ) -> Result<PathBuf, anyhow::Error> {
-        let path = path.into();
+        let path = self.inner.relative_path(&path.into());
         let Some(is_ignored) = &self.is_ignored else {
             return Ok(path);
         };
@@ -169,7 +169,7 @@ impl VirtualCapFilesystem {
         file_type: FileType,
         path: impl Into<PathBuf>,
     ) -> Result<PathBuf, anyhow::Error> {
-        let path = path.into();
+        let path = self.inner.relative_path(&path.into());
         let Some(is_ignored) = &self.is_ignored else {
             return Ok(path);
         };
@@ -185,7 +185,7 @@ impl VirtualCapFilesystem {
         file_type: FileType,
         path: impl Into<PathBuf>,
     ) -> Result<PathBuf, anyhow::Error> {
-        let path = path.into();
+        let path = self.inner.relative_path(&path.into());
         let Some(is_ignored) = &self.is_ignored else {
             return Ok(path);
         };
@@ -400,55 +400,26 @@ impl VirtualCapFilesystem {
         Ok(path)
     }
 
-    fn remap_walk_filter(deny: IsIgnoredFn, root: PathBuf, resolved_root: PathBuf) -> IsIgnoredFn {
-        let resolve = move |path: &Path| {
-            path.strip_prefix(&root)
-                .ok()
-                .map(|rest| resolved_root.join(rest))
-        };
-        let (sync_deny, async_deny) = (deny.clone(), deny);
-        let (sync_resolve, async_resolve) = (resolve.clone(), resolve);
-
-        IsIgnoredFn::new(
-            move |file_type, path: PathBuf| match sync_resolve(&path) {
-                Some(resolved) => sync_deny(file_type, resolved).with_path(path),
-                None => IgnoreVerdict::Skip,
-            },
-            move |file_type, path: PathBuf| {
-                let (deny, resolved) = (async_deny.clone(), async_resolve(&path));
-
-                async move {
-                    match resolved {
-                        Some(resolved) => {
-                            deny.call_async(file_type, resolved).await.with_path(path)
-                        }
-                        None => IgnoreVerdict::Skip,
-                    }
-                }
-            },
-        )
-    }
-
     /// The filter a walk rooted at `path` runs with: the caller's, this filesystem's
     /// own, and for a symlinked root the latter applied to each entry's canonical
     /// path too, so the root's target cannot reach what its real name denies.
     fn walk_filter(
         &self,
         path: &Path,
+        resolved: PathBuf,
         is_ignored: IsIgnoredFn,
     ) -> Result<IsIgnoredFn, anyhow::Error> {
         let Some(deny) = self.link_filter() else {
             return Ok(self.merge_filter(is_ignored));
         };
-
-        let root = self.inner.relative_path(path);
-        let resolved = self.inner.canonicalize(&root)?;
-        let Some(resolved_root) = self.diverged(&root, resolved) else {
+        let Some(resolved_root) = self.diverged(path, resolved) else {
             return Ok(self.merge_filter(is_ignored));
         };
 
         self.check_reachable(FileType::Dir, resolved_root.clone())?;
-        let remapped = Self::remap_walk_filter(deny.clone(), root, resolved_root);
+        let remapped = deny
+            .clone()
+            .remapped(self.inner.relative_path(path), resolved_root);
 
         Ok(self.merge_filter(is_ignored.merge(remapped)))
     }
@@ -456,21 +427,21 @@ impl VirtualCapFilesystem {
     async fn async_walk_filter(
         &self,
         path: &Path,
+        resolved: PathBuf,
         is_ignored: IsIgnoredFn,
     ) -> Result<IsIgnoredFn, anyhow::Error> {
         let Some(deny) = self.link_filter() else {
             return Ok(self.merge_filter(is_ignored));
         };
-
-        let root = self.inner.relative_path(path);
-        let resolved = self.inner.async_canonicalize(&root).await?;
-        let Some(resolved_root) = self.diverged(&root, resolved) else {
+        let Some(resolved_root) = self.diverged(path, resolved) else {
             return Ok(self.merge_filter(is_ignored));
         };
 
         self.async_check_reachable(FileType::Dir, resolved_root.clone())
             .await?;
-        let remapped = Self::remap_walk_filter(deny.clone(), root, resolved_root);
+        let remapped = deny
+            .clone()
+            .remapped(self.inner.relative_path(path), resolved_root);
 
         Ok(self.merge_filter(is_ignored.merge(remapped)))
     }
@@ -1085,7 +1056,10 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
         is_ignored: IsIgnoredFn,
         sort: crate::models::DirectorySortingMode,
     ) -> Result<DirectoryListing, anyhow::Error> {
-        let is_ignored = self.async_walk_filter(path.as_ref(), is_ignored).await?;
+        let resolved = self.inner.async_canonicalize(path).await?;
+        let is_ignored = self
+            .async_walk_filter(path.as_ref(), resolved, is_ignored)
+            .await?;
 
         self.read_dir(path.as_ref(), per_page, page, is_ignored, sort, false)
             .await?
@@ -1109,10 +1083,14 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
             return read_dir_checked(self, path, per_page, page, is_ignored, sort).await;
         }
 
-        let merged = match self
-            .async_walk_filter(path.as_ref(), is_ignored.clone())
-            .await
-        {
+        let merged = match self.inner.async_canonicalize(path).await {
+            Ok(resolved) => {
+                self.async_walk_filter(path.as_ref(), resolved, is_ignored.clone())
+                    .await
+            }
+            Err(err) => Err(err.into()),
+        };
+        let merged = match merged {
             Ok(merged) => merged,
             Err(_) => {
                 let is_dir = self
@@ -1144,8 +1122,9 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
         path: &(dyn AsRef<Path> + Send + Sync),
         is_ignored: IsIgnoredFn,
     ) -> Result<Box<dyn DirectoryWalk + Send + Sync + 'a>, anyhow::Error> {
-        let is_ignored = self.walk_filter(path.as_ref(), is_ignored)?;
-        let walk_dir = self.inner.walk_dir(path)?.with_is_ignored(is_ignored);
+        let (walk_dir, resolved) = self.inner.walk_dir_resolved(path)?;
+        let is_ignored = self.walk_filter(path.as_ref(), resolved, is_ignored)?;
+        let walk_dir = walk_dir.with_is_ignored(is_ignored);
 
         struct IgnoreWalkDir {
             inner: crate::server::filesystem::cap::WalkDir,
@@ -1187,35 +1166,32 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
         path: &(dyn AsRef<Path> + Send + Sync),
         is_ignored: IsIgnoredFn,
     ) -> Result<Box<dyn AsyncDirectoryStreamWalk + Send + Sync + 'a>, anyhow::Error> {
-        let is_ignored = self.async_walk_filter(path.as_ref(), is_ignored).await?;
-        let walk_dir = self
-            .inner
-            .async_walk_dir(path)
-            .await?
-            .with_is_ignored(is_ignored);
+        let (walk_dir, resolved) = self.inner.async_walk_dir_resolved(path).await?;
+        let is_ignored = self
+            .async_walk_filter(path.as_ref(), resolved, is_ignored)
+            .await?;
+        let walk_dir = walk_dir.with_is_ignored(is_ignored);
 
-        struct IgnoreAsyncWalkDir<'a> {
-            inner_fs: &'a crate::server::filesystem::cap::CapFilesystem,
+        struct IgnoreAsyncWalkDir {
             inner: crate::server::filesystem::cap::AsyncWalkDir,
         }
 
         #[async_trait::async_trait]
-        impl<'a> AsyncDirectoryStreamWalk for IgnoreAsyncWalkDir<'a> {
+        impl AsyncDirectoryStreamWalk for IgnoreAsyncWalkDir {
             async fn next_entry(
                 &mut self,
             ) -> Option<Result<(FileType, PathBuf, AsyncReadableFileStream), anyhow::Error>>
             {
-                let entry = self.inner.next_entry().await?;
-
-                let (file_type, path) = match entry {
-                    Ok(entry) => (entry.file_type(), entry.path),
+                let entry = match self.inner.next_entry().await? {
+                    Ok(entry) => entry,
                     Err(err) => return Some(Err(err.into())),
                 };
+                let (file_type, path) = (entry.file_type(), entry.path.clone());
 
                 let reader: AsyncReadableFileStream = if file_type.is_file() {
-                    match self.inner_fs.async_open(&path).await {
-                        Ok(file) => Box::new(file),
-                        Err(_) => Box::new(tokio::io::empty()),
+                    match tokio::task::spawn_blocking(move || entry.open()).await {
+                        Ok(Ok(file)) => Box::new(tokio::fs::File::from_std(file)),
+                        _ => Box::new(tokio::io::empty()),
                     }
                 } else {
                     Box::new(tokio::io::empty())
@@ -1225,10 +1201,7 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
             }
         }
 
-        Ok(Box::new(IgnoreAsyncWalkDir {
-            inner_fs: &self.inner,
-            inner: walk_dir,
-        }))
+        Ok(Box::new(IgnoreAsyncWalkDir { inner: walk_dir }))
     }
 
     fn read_file(
@@ -1285,8 +1258,15 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
         progress: crate::server::filesystem::archive::create::ArchiveProgress,
         is_ignored: IsIgnoredFn,
     ) -> Result<crate::io::fallible_reader::FalliblePipeReader, anyhow::Error> {
-        let is_ignored = self.async_walk_filter(path.as_ref(), is_ignored).await?;
-        let names = self.inner.async_read_dir_all(path).await?;
+        let resolved = self.inner.async_canonicalize(path).await?;
+        let requested = self.inner.relative_path(path.as_ref());
+        let mut is_ignored = self
+            .async_walk_filter(&requested, resolved.clone(), is_ignored)
+            .await?;
+        if resolved != requested {
+            is_ignored = is_ignored.remapped(resolved.clone(), requested);
+        }
+        let names = self.inner.async_read_dir_all(&resolved).await?;
         let file_compression_threads = self
             .server
             .app_state
@@ -1299,7 +1279,7 @@ impl super::VirtualReadableFilesystem for VirtualCapFilesystem {
 
         tokio::spawn({
             let filesystem = self.inner.clone();
-            let path = path.as_ref().to_path_buf();
+            let path = resolved;
 
             async move {
                 let writer = writer.into_sync();
@@ -1605,13 +1585,16 @@ impl super::VirtualWritableFilesystem for VirtualCapFilesystem {
         original: &(dyn AsRef<Path> + Send + Sync),
         link: &(dyn AsRef<Path> + Send + Sync),
     ) -> Result<(), anyhow::Error> {
-        let link = self.check_write(FileType::File, link.as_ref(), false)?;
-        let mut original = self.check_ignored(FileType::File, original.as_ref())?;
-        if let Some(resolved) = self.written_target(&original, false)? {
-            original = self.check_ignored(FileType::File, resolved)?;
-        }
+        self.check_writable()?;
+        let link = self.check_ignored(FileType::File, link.as_ref())?;
+        let link = self.check_ignored(FileType::File, self.inner.try_canonicalize_parent(link)?)?;
+        let original = self.check_ignored(FileType::File, original.as_ref())?;
+        let original = self.check_ignored(
+            FileType::File,
+            self.inner.try_canonicalize_parent(original)?,
+        )?;
 
-        self.inner.hard_link(original, &self.inner, &link)?;
+        self.inner.hard_link(original, &self.inner, link)?;
 
         Ok(())
     }
@@ -1828,14 +1811,19 @@ impl super::VirtualWritableFilesystem for VirtualCapFilesystem {
             .async_check_write(file_type, to.as_ref(), false)
             .await?;
 
-        self.inner.async_rename(from, &self.inner, to).await?;
+        let from = self.inner.async_try_canonicalize_parent(from).await?;
+        let from = self.async_check_ignored(file_type, from).await?;
+        let to = self.inner.async_try_canonicalize_parent(to).await?;
+        let to = self.async_check_ignored(file_type, to).await?;
+
+        self.inner.async_rename_resolved(from, to).await?;
 
         Ok(())
     }
 
     fn quota_copy_from(
         &self,
-        source_server: &crate::server::Server,
+        source_filesystem: &VirtualCapFilesystem,
         source: &Path,
         destination: &Path,
         permissions: Option<PortablePermissions>,
@@ -1848,22 +1836,26 @@ impl super::VirtualWritableFilesystem for VirtualCapFilesystem {
             ));
         }
 
+        let source = source_filesystem.check_ignored(FileType::File, source)?;
         let destination = self.check_write(FileType::File, destination, true)?;
 
-        Ok(source_server.filesystem.quota_copy(
-            source,
+        Ok(source_filesystem.inner.quota_copy(
+            &source,
             &destination,
             &self.server,
             permissions,
             None,
             progress,
             listener,
-            |file| self.check_opened(&destination, file),
+            |source_file, file| {
+                source_filesystem.check_opened(&source, source_file)?;
+                self.check_opened(&destination, file)
+            },
         )?)
     }
     async fn async_quota_copy_from(
         &self,
-        source_server: &crate::server::Server,
+        source_filesystem: &VirtualCapFilesystem,
         source: &Path,
         destination: &Path,
         permissions: Option<PortablePermissions>,
@@ -1873,14 +1865,14 @@ impl super::VirtualWritableFilesystem for VirtualCapFilesystem {
 
         let copied = tokio::task::spawn_blocking({
             let this = self.clone();
-            let source_server = source_server.clone();
+            let source_filesystem = source_filesystem.clone();
             let source = source.to_path_buf();
             let destination = destination.to_path_buf();
             let progress = progress.cloned();
 
             move || {
                 this.quota_copy_from(
-                    &source_server,
+                    &source_filesystem,
                     &source,
                     &destination,
                     permissions,
@@ -3223,7 +3215,7 @@ mod tests {
             let copied = fixture
                 .fs
                 .async_quota_copy_from(
-                    &fixture.server,
+                    &fixture.fs,
                     Path::new("a.txt"),
                     Path::new("copy.txt"),
                     None,
@@ -3238,7 +3230,7 @@ mod tests {
                     fixture
                         .fs
                         .async_quota_copy_from(
-                            &fixture.server,
+                            &fixture.fs,
                             Path::new("a.txt"),
                             Path::new(destination),
                             None,
@@ -3265,7 +3257,7 @@ mod tests {
             assert!(
                 merged
                     .async_quota_copy_from(
-                        &fixture.server,
+                        &fixture.fs,
                         Path::new("a.txt"),
                         Path::new("request-denied-new.txt"),
                         None,
@@ -3291,7 +3283,7 @@ mod tests {
                 fixture
                     .fs
                     .async_quota_copy_from(
-                        &fixture.server,
+                        &fixture.fs,
                         Path::new("a.txt"),
                         Path::new("copy.txt"),
                         None,
@@ -3316,7 +3308,7 @@ mod tests {
                 fixture
                     .fs
                     .async_quota_copy_from(
-                        &fixture.server,
+                        &fixture.fs,
                         Path::new("file-link"),
                         Path::new("copy.txt"),
                         None,
@@ -3414,5 +3406,212 @@ mod tests {
 
             Ok(())
         });
+    }
+
+    #[cfg(unix)]
+    async fn linked_secret_fixture() -> Result<(ListingFixture, PathBuf), anyhow::Error> {
+        let mut fixture = ListingFixture::new(0).await?;
+        fixture.fs.is_writable = true;
+        let root = fixture.server.filesystem.base_path.to_path_buf();
+        std::fs::create_dir(root.join("secret"))?;
+        std::fs::create_dir(root.join("own"))?;
+        std::fs::write(root.join("secret/key.txt"), b"key")?;
+        std::fs::write(root.join("secret/ok.txt"), b"ok")?;
+        std::fs::write(root.join("own/key.txt"), b"own")?;
+        std::os::unix::fs::symlink("secret", root.join("peek"))?;
+        fixture
+            .server
+            .filesystem
+            .update_ignored(&["/secret/key.txt"])
+            .await;
+
+        Ok((fixture, root))
+    }
+
+    /// Swaps `own` for a symlink to `secret` once `own/key.txt` has been judged.
+    #[cfg(unix)]
+    fn swap_after_judging(root: PathBuf) -> IsIgnoredFn {
+        IsIgnoredFn::from(move |_: FileType, path: PathBuf| {
+            if path.ends_with("own/key.txt") && !root.join("moved").exists() {
+                std::fs::rename(root.join("own"), root.join("moved"))
+                    .expect("failed to move directory");
+                std::os::unix::fs::symlink("secret", root.join("own"))
+                    .expect("failed to link directory");
+            }
+
+            IgnoreVerdict::Keep(path)
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_does_not_link_a_file_swapped_in_after_the_check() {
+        use std::os::unix::fs::MetadataExt;
+
+        with_one_blocking_worker(|| async {
+            let (fixture, root) = linked_secret_fixture().await?;
+            let fs = fixture
+                .fs
+                .clone()
+                .with_is_ignored(swap_after_judging(root.clone()));
+
+            let linked = std::thread::spawn(move || {
+                fs.create_hard_link(&"own/key.txt", &"linked.txt").is_ok()
+            })
+            .join()
+            .expect("hard link worker panicked");
+
+            assert!(root.join("moved").exists());
+            if linked {
+                assert_ne!(
+                    std::fs::metadata(root.join("linked.txt"))?.ino(),
+                    std::fs::metadata(root.join("secret/key.txt"))?.ino()
+                );
+            } else {
+                assert!(!root.join("linked.txt").exists());
+            }
+
+            Ok(())
+        });
+    }
+
+    // VirtualCapFilesystem::async_quota_copy_from
+    #[cfg(unix)]
+    #[test]
+    fn quota_copy_through_a_symlinked_parent_checks_both_ends() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (fixture, root) = linked_secret_fixture().await?;
+            let copy = async |source: &str, destination: &str| {
+                fixture
+                    .fs
+                    .async_quota_copy_from(
+                        &fixture.fs,
+                        Path::new(source),
+                        Path::new(destination),
+                        None,
+                        None,
+                    )
+                    .await
+            };
+
+            assert!(copy("peek/key.txt", "stolen.txt").await.is_err());
+            assert_ne!(
+                std::fs::read(root.join("stolen.txt")).ok().as_deref(),
+                Some(&b"key"[..])
+            );
+            assert!(copy("own/key.txt", "peek/key.txt").await.is_err());
+            assert_eq!(std::fs::read(root.join("secret/key.txt"))?, b"key");
+
+            copy("peek/ok.txt", "peek/copied.txt").await?;
+            assert_eq!(std::fs::read(root.join("secret/copied.txt"))?, b"ok");
+
+            Ok(())
+        })
+    }
+
+    // VirtualCapFilesystem::walk_dir, async_walk_dir_stream, async_read_dir_archive
+    #[cfg(unix)]
+    #[test]
+    fn walks_rooted_at_a_symlink_apply_the_real_paths_denies() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (fixture, _root) = linked_secret_fixture().await?;
+
+            let fs = fixture.fs.clone();
+            let walked = std::thread::spawn(move || -> Result<Vec<PathBuf>, anyhow::Error> {
+                let mut walk = fs.walk_dir(&"peek", IsIgnoredFn::default())?;
+                let mut paths = Vec::new();
+                while let Some(entry) = walk.next_entry() {
+                    paths.push(entry?.1);
+                }
+                Ok(paths)
+            })
+            .join()
+            .expect("walk worker panicked")?;
+
+            let mut streamed = Vec::new();
+            let mut walk = fixture
+                .fs
+                .async_walk_dir_stream(&"peek", IsIgnoredFn::default())
+                .await?;
+            while let Some(entry) = walk.next_entry().await {
+                streamed.push(entry?.1);
+            }
+
+            let archived = archive_entries(&fixture.fs, "peek", IsIgnoredFn::default())
+                .await?
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+
+            for (surface, paths) in [
+                ("walk", walked),
+                ("stream", streamed),
+                ("archive", archived),
+            ] {
+                assert!(
+                    !paths.iter().any(|path| path.ends_with("key.txt")),
+                    "{surface}: {paths:?}"
+                );
+                assert!(
+                    paths.iter().any(|path| path.ends_with("ok.txt")),
+                    "{surface}: {paths:?}"
+                );
+            }
+
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walks_do_not_read_a_file_swapped_in_after_the_check() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (fixture, root) = linked_secret_fixture().await?;
+            let mut walk = fixture
+                .fs
+                .async_walk_dir_stream(&"own", swap_after_judging(root.clone()))
+                .await?;
+            while let Some(entry) = walk.next_entry().await {
+                if let Ok((_, path, mut reader)) = entry {
+                    let mut contents = Vec::new();
+                    tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut contents).await?;
+                    assert_ne!(contents, b"key", "{}", path.display());
+                }
+            }
+            assert!(root.join("moved").exists());
+
+            let (fixture, root) = linked_secret_fixture().await?;
+            let entries = archive_entries(&fixture.fs, "own", swap_after_judging(root.clone()))
+                .await
+                .unwrap_or_default();
+            assert!(
+                !entries.iter().any(|(_, contents)| contents == b"key"),
+                "{entries:?}"
+            );
+            assert!(root.join("moved").exists());
+
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    async fn archive_entries(
+        fs: &VirtualCapFilesystem,
+        path: &str,
+        is_ignored: IsIgnoredFn,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>, anyhow::Error> {
+        let mut reader = fs
+            .async_read_dir_archive(
+                &path,
+                StreamableArchiveFormat::Tar,
+                CompressionLevel::default(),
+                crate::server::filesystem::archive::create::ArchiveProgress::default(),
+                is_ignored,
+            )
+            .await?;
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut bytes).await?;
+
+        tar_entries(&bytes)
     }
 }

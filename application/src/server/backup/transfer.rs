@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha1::Digest;
 use std::{
     collections::{BTreeMap, HashSet},
+    io::Write,
     pin::Pin,
     str::FromStr,
     sync::{
@@ -512,6 +513,7 @@ pub struct BackupReceiver {
     database: HashSet<uuid::Uuid>,
 
     received: ReceivedBackups,
+    btrfs_subvolumes: super::adapters::btrfs_stream::ReceivedSubvolumes,
     checksum: Option<String>,
 }
 
@@ -529,6 +531,7 @@ impl BackupReceiver {
             allowed,
             database,
             received: ReceivedBackups::default(),
+            btrfs_subvolumes: Default::default(),
             checksum: None,
         }
     }
@@ -611,9 +614,10 @@ impl BackupReceiver {
                         MAX_IGNORE_LEN,
                     ))?;
 
-                    if let Err(err) = std::fs::create_dir_all(&backup_path)
-                        .and_then(|_| std::fs::write(&ignore_path, contents))
-                    {
+                    if let Err(err) = std::fs::create_dir_all(&backup_path).and_then(|_| {
+                        std::fs::remove_file(&ignore_path).ok();
+                        std::fs::File::create_new(&ignore_path)?.write_all(contents.as_bytes())
+                    }) {
                         tracing::error!(
                             "failed to write ignore file {}: {err:#?}",
                             ignore_path.display()
@@ -744,18 +748,29 @@ impl BackupReceiver {
             Some("backup/btrfs") => {
                 use crate::server::backup::adapters::btrfs::BtrfsBackup;
 
+                if !self
+                    .state
+                    .config
+                    .load()
+                    .system
+                    .disk_limiter_mode
+                    .is_btrfs_subvolume()
+                {
+                    return Err(anyhow::anyhow!(
+                        "transfer contains btrfs backup {uuid}, but this node does not use btrfs subvolumes"
+                    ));
+                }
+
                 let backup_path = BtrfsBackup::get_backup_path(&self.state.config, uuid);
                 let subvolume_path = BtrfsBackup::get_subvolume_path(&self.state.config, uuid);
 
-                if std::fs::metadata(&subvolume_path).is_ok() {
-                    std::process::Command::new("btrfs")
-                        .args(["subvolume", "delete"])
-                        .arg(&subvolume_path)
-                        .output()
-                        .ok();
-                }
+                BtrfsBackup::remove_received(&backup_path);
 
-                if let Err(err) = std::fs::create_dir_all(&backup_path) {
+                if let Err(err) = backup_path
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| std::fs::create_dir(&backup_path))
+                {
                     tracing::error!(
                         "failed to create btrfs backup directory {}: {err:#?}",
                         backup_path.display()
@@ -782,9 +797,24 @@ impl BackupReceiver {
                 let mut reader = HashReader::new_with_hasher(reader, sha2::Sha256::new());
 
                 let mut command = std::process::Command::new("btrfs");
-                command.arg("receive");
+                command.args(["receive", "--chroot"]);
                 if let Some(mount_point) = BtrfsBackup::filesystem_mount_point(&backup_path) {
                     command.arg("-m").arg(mount_point);
+                }
+
+                // a stream can create device nodes and write through them, chroot or not
+                // SAFETY: the hook only issues a prctl, and neither allocates nor takes locks
+                // between fork and exec.
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+
+                    command.pre_exec(|| {
+                        rustix::thread::remove_capability_from_bounding_set(
+                            rustix::thread::CapabilitySet::MKNOD,
+                        )
+                        .map_err(Into::into)
+                    });
                 }
 
                 let mut child = match command
@@ -809,7 +839,7 @@ impl BackupReceiver {
                     buffer
                 });
 
-                let copy_result = crate::io::copy(&mut reader, &mut stdin);
+                let copy_result = self.btrfs_subvolumes.copy_stream(&mut reader, &mut stdin);
                 drop(stdin);
 
                 if copy_result.is_err() {
@@ -820,8 +850,13 @@ impl BackupReceiver {
                 let stderr =
                     String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default()).into_owned();
 
-                let received = copy_result.is_ok() && status.as_ref().is_ok_and(|s| s.success());
-                let synced = received
+                let (identity, copy_result) = match copy_result {
+                    Ok(identity) => (Some(identity), Ok(())),
+                    Err(err) => (None, Err(err)),
+                };
+                let received = identity.is_some() && status.as_ref().is_ok_and(|s| s.success());
+                let intact = received && BtrfsBackup::is_only_subvolume(&backup_path);
+                let synced = intact
                     && std::process::Command::new("btrfs")
                         .args(["filesystem", "sync"])
                         .arg(&subvolume_path)
@@ -829,6 +864,14 @@ impl BackupReceiver {
                         .is_ok_and(|output| output.status.success());
 
                 if synced {
+                    if let Some(identity) = identity
+                        && let Err(err) = self.btrfs_subvolumes.insert(identity, &subvolume_path)
+                    {
+                        tracing::warn!(
+                            "failed to open received btrfs backup {uuid}, later backups cannot build on it: {err}"
+                        );
+                    }
+
                     self.received.uuids.push(uuid);
                     self.checksum = Some(hex::encode(reader.finish()));
 
@@ -876,17 +919,10 @@ impl BackupReceiver {
                     tracing::debug!("btrfs backup {uuid} received successfully");
                 } else {
                     tracing::error!(
-                        "failed to receive btrfs backup {uuid}: copy={copy_result:?}, status={status:?}, synced={synced}, stderr={stderr}"
+                        "failed to receive btrfs backup {uuid}: copy={copy_result:?}, status={status:?}, intact={intact}, synced={synced}, stderr={stderr}"
                     );
 
-                    if std::fs::metadata(&subvolume_path).is_ok() {
-                        std::process::Command::new("btrfs")
-                            .args(["subvolume", "delete"])
-                            .arg(&subvolume_path)
-                            .output()
-                            .ok();
-                    }
-                    std::fs::remove_dir_all(&backup_path).ok();
+                    BtrfsBackup::remove_received(&backup_path);
                 }
             }
             Some("backup/ddup-bak") => {
@@ -974,5 +1010,112 @@ impl BackupReceiver {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::server::{
+        backup::adapters::btrfs::BtrfsBackup, filesystem::limiter::DiskLimiterMode,
+    };
+    use axum::extract::FromRequest;
+
+    fn mock_state(backup_directory: &std::path::Path) -> crate::routes::State {
+        let state = crate::routes::AppState::mock();
+        state
+            .config
+            .mutate_in_place_for_testing()
+            .system
+            .backup_directory =
+            crate::config::SystemPath::new(backup_directory.to_string_lossy().into_owned());
+
+        state
+    }
+
+    async fn receive_field(
+        state: &crate::routes::State,
+        uuid: uuid::Uuid,
+        name: String,
+        content_type: &str,
+        body: &str,
+    ) -> Result<(), anyhow::Error> {
+        let request = axum::http::Request::builder()
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body(axum::body::Body::from(format!(
+                "--B\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"f\"\r\nContent-Type: {content_type}\r\n\r\n{body}\r\n--B--\r\n"
+            )))
+            .unwrap();
+        let mut multipart = axum::extract::Multipart::from_request(request, &())
+            .await
+            .unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let state = state.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let (_guard, listener) = crate::io::abort::AbortGuard::new();
+            let mut receiver =
+                BackupReceiver::new(state, listener, HashSet::from([uuid]), HashSet::new());
+            let field = runtime.block_on(multipart.next_field()).unwrap().unwrap();
+
+            receiver.handle_field(&runtime, field)
+        })
+        .await
+        .unwrap()
+    }
+
+    // BackupReceiver
+    #[tokio::test(flavor = "multi_thread")]
+    async fn btrfs_streams_are_refused_without_the_btrfs_disk_limiter() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = mock_state(temp.path());
+        let uuid = uuid::Uuid::new_v4();
+
+        let result = receive_field(
+            &state,
+            uuid,
+            format!("backup-{uuid}"),
+            "backup/btrfs",
+            "stream",
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ignore_files_replace_a_planted_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = mock_state(&temp.path().join("backups"));
+        state
+            .config
+            .mutate_in_place_for_testing()
+            .system
+            .disk_limiter_mode = DiskLimiterMode::BtrfsSubvolume;
+
+        let uuid = uuid::Uuid::new_v4();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let ignore_path = BtrfsBackup::get_ignore_path(&state.config, uuid);
+        std::fs::create_dir_all(ignore_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim, &ignore_path).unwrap();
+
+        receive_field(
+            &state,
+            uuid,
+            format!("backup-ignore-{uuid}"),
+            "text/plain",
+            "logs\n*.tmp",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(ignore_path.symlink_metadata().unwrap().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&ignore_path).unwrap(),
+            "logs\n*.tmp"
+        );
     }
 }

@@ -338,11 +338,11 @@ impl VirtualDdupBakArchive {
         entry: &Entry,
         repository: &Option<Arc<ddup_bak::repository::Repository>>,
         archive: &mut tar::Builder<impl Write + 'static>,
-        parent_path: &Path,
+        root: &Path,
         progress: &crate::server::filesystem::archive::create::ArchiveProgress,
         is_ignored: &IsIgnoredFn,
     ) -> Result<(), anyhow::Error> {
-        let mut stack: Vec<(PathBuf, &Entry)> = vec![(parent_path.to_path_buf(), entry)];
+        let mut stack: Vec<(PathBuf, &Entry)> = vec![(root.to_path_buf(), entry)];
 
         while let Some((parent_path, entry)) = stack.pop() {
             let path = parent_path.join(entry.name());
@@ -352,6 +352,8 @@ impl VirtualDdupBakArchive {
             else {
                 continue;
             };
+
+            let name = path.strip_prefix(root)?;
 
             let mut entry_header = tar::Header::new_gnu();
             entry_header.set_size(0);
@@ -368,7 +370,7 @@ impl VirtualDdupBakArchive {
                     if kept {
                         entry_header.set_entry_type(tar::EntryType::Directory);
 
-                        archive.append_data(&mut entry_header, &path, std::io::empty())?;
+                        archive.append_data(&mut entry_header, name, std::io::empty())?;
                     }
 
                     for child in dir.entries.iter().rev() {
@@ -383,13 +385,13 @@ impl VirtualDdupBakArchive {
                         .counting_reader(repository.entry_reader(Entry::File(file.clone()))?);
                     let reader = FixedReader::new_with_fixed_bytes(reader, file.size_real as usize);
 
-                    archive.append_data(&mut entry_header, &path, reader)?;
+                    archive.append_data(&mut entry_header, name, reader)?;
                     progress.increment_files();
                 }
                 Entry::Symlink(link) => {
                     entry_header.set_entry_type(tar::EntryType::Symlink);
 
-                    archive.append_link(&mut entry_header, &path, &link.target)?;
+                    archive.append_link(&mut entry_header, name, &link.target)?;
                     progress.increment_files();
                 }
             }
@@ -402,7 +404,7 @@ impl VirtualDdupBakArchive {
         entry: &Entry,
         repository: &Option<Arc<ddup_bak::repository::Repository>>,
         itaf_enc: &mut ItafEncoder<W>,
-        parent_path: &Path,
+        root: &Path,
         progress: &crate::server::filesystem::archive::create::ArchiveProgress,
         is_ignored: &IsIgnoredFn,
     ) -> Result<(), anyhow::Error> {
@@ -428,7 +430,7 @@ impl VirtualDdupBakArchive {
 
         let mut open: Vec<(compact_str::CompactString, Metadata, bool)> = Vec::new();
         let mut stack: Vec<Work> = vec![Work::Visit {
-            parent_path: parent_path.to_path_buf(),
+            parent_path: root.to_path_buf(),
             entry,
         }];
 
@@ -513,11 +515,11 @@ impl VirtualDdupBakArchive {
         repository: &Option<Arc<ddup_bak::repository::Repository>>,
         zip: &mut zip::ZipWriter<zip::write::StreamWriter<crate::io::pipe::SyncPipeWriter>>,
         compression_level: CompressionLevel,
-        parent_path: &Path,
+        root: &Path,
         progress: &crate::server::filesystem::archive::create::ArchiveProgress,
         is_ignored: &IsIgnoredFn,
     ) -> Result<(), anyhow::Error> {
-        let mut stack: Vec<(PathBuf, &Entry)> = vec![(parent_path.to_path_buf(), entry)];
+        let mut stack: Vec<(PathBuf, &Entry)> = vec![(root.to_path_buf(), entry)];
 
         while let Some((parent_path, entry)) = stack.pop() {
             let path = parent_path.join(entry.name());
@@ -527,6 +529,8 @@ impl VirtualDdupBakArchive {
             else {
                 continue;
             };
+
+            let name = path.strip_prefix(root)?;
 
             let size = match entry {
                 Entry::File(file) => file.size_real,
@@ -549,7 +553,7 @@ impl VirtualDdupBakArchive {
             match entry {
                 Entry::Directory(dir) => {
                     if kept {
-                        zip.add_directory(path.to_string_lossy(), options)?;
+                        zip.add_directory(name.to_string_lossy(), options)?;
                     }
 
                     for child in dir.entries.iter().rev() {
@@ -562,12 +566,12 @@ impl VirtualDdupBakArchive {
                     let mut reader =
                         FixedReader::new_with_fixed_bytes(reader, file.size_real as usize);
 
-                    zip.start_file(path.to_string_lossy(), options)?;
+                    zip.start_file(name.to_string_lossy(), options)?;
                     crate::io::copy(&mut reader, zip)?;
                     progress.increment_files();
                 }
                 Entry::Symlink(link) => {
-                    zip.add_symlink(path.to_string_lossy(), &link.target, options)?;
+                    zip.add_symlink(name.to_string_lossy(), &link.target, options)?;
                     progress.increment_files();
                 }
             }
@@ -1018,7 +1022,7 @@ impl VirtualReadableFilesystem for VirtualDdupBakArchive {
                                     &repository,
                                     &mut zip,
                                     compression_level,
-                                    Path::new(""),
+                                    &path,
                                     &progress,
                                     &is_ignored,
                                 )?;
@@ -1032,7 +1036,7 @@ impl VirtualReadableFilesystem for VirtualDdupBakArchive {
                                         &repository,
                                         &mut zip,
                                         compression_level,
-                                        Path::new(""),
+                                        &path,
                                         &progress,
                                         &is_ignored,
                                     )?;
@@ -1082,7 +1086,7 @@ impl VirtualReadableFilesystem for VirtualDdupBakArchive {
                                     entry,
                                     &repository,
                                     &mut tar,
-                                    Path::new(""),
+                                    &path,
                                     &progress,
                                     &is_ignored,
                                 )?;
@@ -1095,7 +1099,7 @@ impl VirtualReadableFilesystem for VirtualDdupBakArchive {
                                         entry,
                                         &repository,
                                         &mut tar,
-                                        Path::new(""),
+                                        &path,
                                         &progress,
                                         &is_ignored,
                                     )?;
@@ -1151,7 +1155,7 @@ impl VirtualReadableFilesystem for VirtualDdupBakArchive {
                                     entry,
                                     &repository,
                                     &mut itaf_enc,
-                                    Path::new(""),
+                                    &path,
                                     &progress,
                                     &is_ignored,
                                 )?;
@@ -1164,7 +1168,7 @@ impl VirtualReadableFilesystem for VirtualDdupBakArchive {
                                         entry,
                                         &repository,
                                         &mut itaf_enc,
-                                        Path::new(""),
+                                        &path,
                                         &progress,
                                         &is_ignored,
                                     )?;

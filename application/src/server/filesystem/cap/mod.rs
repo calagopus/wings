@@ -9,7 +9,6 @@ use arc_swap::ArcSwapOption;
 use cap_std::fs::{Metadata, OpenOptions};
 use std::{
     borrow::Cow,
-    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -138,6 +137,21 @@ impl CapFilesystem {
         result
     }
 
+    /// Whether `path` is spelled exactly as its components, which hide repeated and
+    /// trailing separators and inner `.` that a byte-wise matcher would still see.
+    fn is_normalized(path: &Path) -> bool {
+        let mut len = 0;
+        for component in path.components() {
+            let std::path::Component::Normal(name) = component else {
+                return false;
+            };
+
+            len += name.len() + usize::from(len > 0);
+        }
+
+        len == path.as_os_str().len()
+    }
+
     /// Borrows `path` when it is already relative and free of `.` / `..` components,
     /// which is the case for every path the listing pipeline builds from a resolved root.
     #[inline]
@@ -147,10 +161,7 @@ impl CapFilesystem {
             Err(_) => Self::strip_root(path),
         };
 
-        if path
-            .components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)))
-        {
+        if Self::is_normalized(path) {
             Cow::Borrowed(path)
         } else {
             Cow::Owned(
@@ -182,6 +193,19 @@ impl CapFilesystem {
     #[inline]
     pub fn relative_path(&self, path: &Path) -> PathBuf {
         self.relative_path_cow(path).into_owned()
+    }
+
+    /// [`Self::relative_path`] keeping a trailing separator, which [`Self::at_parent`]
+    /// acts through.
+    #[cfg(target_os = "linux")]
+    fn relative_path_at(&self, path: &Path) -> PathBuf {
+        let mut relative = self.relative_path(path);
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if !relative.as_os_str().is_empty() && (bytes.ends_with(b"/") || bytes.ends_with(b"/.")) {
+            relative.push("");
+        }
+
+        relative
     }
 
     pub fn resolve_symlink_contents(link: &Path, target: &Path) -> (PathBuf, PathBuf) {
@@ -659,6 +683,80 @@ impl CapFilesystem {
         Ok(())
     }
 
+    /// Like [`Self::rename`], but refuses when a symlink lies on the way to either
+    /// parent, so exactly the paths that were judged are the ones acted on.
+    pub async fn async_rename_resolved(
+        &self,
+        from: impl AsRef<Path>,
+        to: impl AsRef<Path>,
+    ) -> Result<(), std::io::Error> {
+        let from = self.relative_path(from.as_ref());
+        let to = self.relative_path(to.as_ref());
+
+        self.blocking(move |filesystem| {
+            let (from_parent, from_name) = filesystem.open_parent_resolved(&from)?;
+            let (to_parent, to_name) = filesystem.open_parent_resolved(&to)?;
+
+            from_parent.rename(from_name, &to_parent, to_name)
+        })
+        .await
+    }
+
+    fn open_parent_resolved<'a>(
+        &self,
+        path: &'a Path,
+    ) -> Result<(cap_std::fs::Dir, &'a std::ffi::OsStr), std::io::Error> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path has no final component",
+            ));
+        };
+
+        let inner = self.get_inner()?;
+        if parent.as_os_str().is_empty() {
+            return Ok((inner.try_clone()?, name));
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = Self::open_without_symlinks(
+            &inner,
+            parent,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY,
+        )? {
+            return Ok((cap_std::fs::Dir::from_std_file(dir), name));
+        }
+
+        let dir = inner.open_dir(parent)?;
+        self.ensure_resolved(&dir, parent)?;
+
+        Ok((dir, name))
+    }
+
+    /// Fails unless `opened` really is the entry at `path`, and not one a symlink on
+    /// the way led to.
+    #[cfg(target_os = "linux")]
+    fn ensure_resolved(
+        &self,
+        opened: &(impl std::os::fd::AsFd + std::os::fd::AsRawFd),
+        path: &Path,
+    ) -> Result<(), std::io::Error> {
+        if self.opened_relative_path(opened)? != path {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn ensure_resolved<T>(&self, _opened: &T, path: &Path) -> Result<(), std::io::Error> {
+        if self.canonicalize(path)? != path {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+
+        Ok(())
+    }
+
     pub async fn async_metadata(&self, path: impl AsRef<Path>) -> Result<Metadata, std::io::Error> {
         let path = path.as_ref().to_path_buf();
 
@@ -840,12 +938,13 @@ impl CapFilesystem {
     /// Path of an opened file relative to the root, as the kernel resolved it when the
     /// file was opened, so swapping symlinks after the open cannot change the answer.
     #[cfg(target_os = "linux")]
-    pub fn opened_relative_path(&self, file: &std::fs::File) -> Result<PathBuf, std::io::Error> {
-        use std::os::unix::fs::MetadataExt;
-
+    pub fn opened_relative_path(
+        &self,
+        file: &(impl std::os::fd::AsFd + std::os::fd::AsRawFd),
+    ) -> Result<PathBuf, std::io::Error> {
         let root = std::fs::read_link(proc_fd_path(&self.get_inner()?))?;
         let opened = std::fs::read_link(proc_fd_path(file))?;
-        if file.metadata()?.nlink() == 0 {
+        if rustix::fs::fstat(file)?.st_nlink == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
 
@@ -920,14 +1019,26 @@ impl CapFilesystem {
         Ok(content)
     }
 
-    pub fn read_to_vec(
+    pub async fn async_read_to_vec_resolved(
+        &self,
+        path: impl AsRef<Path>,
+        limit: usize,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        let path = path.as_ref().to_path_buf();
+
+        self.blocking(move |filesystem| filesystem.read_to_vec_resolved(path, limit))
+            .await
+    }
+
+    /// Reads through [`Self::open_resolved`].
+    pub fn read_to_vec_resolved(
         &self,
         path: impl AsRef<Path>,
         limit: usize,
     ) -> Result<Vec<u8>, std::io::Error> {
         let mut content = Vec::new();
         std::io::Read::read_to_end(
-            &mut std::io::Read::take(self.open(path)?, limit as u64),
+            &mut std::io::Read::take(self.open_resolved(path)?, limit as u64),
             &mut content,
         )?;
 
@@ -1010,6 +1121,20 @@ impl CapFilesystem {
 
             Ok(None)
         }
+    }
+
+    /// Like [`Self::open`], but fails when a symlink lies on the way, for paths that
+    /// were resolved before they were judged.
+    pub fn open_resolved(&self, path: impl AsRef<Path>) -> Result<std::fs::File, std::io::Error> {
+        let path = self.relative_path(path.as_ref());
+        if let Some(file) = self.open_exact(&path)? {
+            return Ok(file);
+        }
+
+        let file = self.open(&path)?;
+        self.ensure_resolved(&file, &path)?;
+
+        Ok(file)
     }
 
     pub fn open_with(
@@ -1138,14 +1263,14 @@ impl CapFilesystem {
             permissions,
             modified,
             progress,
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
         .await
     }
 
-    /// Like [`Self::async_quota_copy`], but runs `check` on the opened destination
-    /// before it is truncated, so a destination swapped in after it was judged is
-    /// refused without being overwritten.
+    /// Like [`Self::async_quota_copy`], but runs `check` on the opened source and
+    /// destination before the latter is truncated, so a file swapped in after its
+    /// path was judged is refused without being read or overwritten.
     #[allow(clippy::too_many_arguments)]
     pub async fn async_quota_copy_checked(
         &self,
@@ -1155,7 +1280,7 @@ impl CapFilesystem {
         permissions: Option<PortablePermissions>,
         modified: Option<std::time::SystemTime>,
         progress: Option<&Arc<AtomicU64>>,
-        check: impl FnOnce(&std::fs::File) -> Result<(), anyhow::Error> + Send + 'static,
+        check: impl FnOnce(&std::fs::File, &std::fs::File) -> Result<(), anyhow::Error> + Send + 'static,
     ) -> Result<u64, std::io::Error> {
         let (guard, listener) = AbortGuard::new();
 
@@ -1196,7 +1321,7 @@ impl CapFilesystem {
         modified: Option<std::time::SystemTime>,
         progress: Option<&Arc<AtomicU64>>,
         listener: AbortListener,
-        check: impl FnOnce(&std::fs::File) -> Result<(), anyhow::Error>,
+        check: impl FnOnce(&std::fs::File, &std::fs::File) -> Result<(), anyhow::Error>,
     ) -> Result<u64, std::io::Error> {
         let path = self.relative_path(path.as_ref());
         let destination_path = destination_server
@@ -1274,7 +1399,7 @@ impl CapFilesystem {
                 "Destination path exists and is not a file",
             ));
         }
-        if let Err(err) = check(&writer) {
+        if let Err(err) = check(&reader, &writer) {
             #[cfg(target_os = "linux")]
             if destination_metadata.is_none()
                 && writer.metadata().is_ok_and(|metadata| metadata.len() == 0)
@@ -1455,7 +1580,7 @@ impl CapFilesystem {
     ) -> Result<(), std::io::Error> {
         #[cfg(target_os = "linux")]
         {
-            let path = self.relative_path(path.as_ref());
+            let path = self.relative_path_at(path.as_ref());
             let inner = self.get_inner()?;
 
             let times = Self::timestamps(modification_time, access_time)?;
@@ -1753,7 +1878,7 @@ impl CapFilesystem {
         uid: rustix::fs::Uid,
         gid: rustix::fs::Gid,
     ) -> Result<(), std::io::Error> {
-        let path = self.relative_path_cow(path.as_ref());
+        let path = self.relative_path_at(path.as_ref());
         let inner = self.get_inner()?;
 
         Self::at_parent(&inner, &path, |fd, name, flags| {
@@ -1826,6 +1951,33 @@ impl CapFilesystem {
         Ok(())
     }
 
+    /// Like [`Self::async_symlink_contents`], but fails when a symlink lies on the way to
+    /// the directory of `link`.
+    pub async fn async_symlink_contents_resolved(
+        &self,
+        contents: impl AsRef<Path>,
+        link: impl AsRef<Path>,
+    ) -> Result<(), std::io::Error> {
+        #[cfg(unix)]
+        {
+            let contents = contents.as_ref().to_path_buf();
+            let link = self.relative_path(link.as_ref());
+
+            self.blocking(move |filesystem| {
+                let (dir, name) = filesystem.open_parent_resolved(&link)?;
+
+                dir.symlink(contents, name)
+            })
+            .await
+        }
+        #[cfg(windows)]
+        {
+            self.async_symlink_contents(contents, link).await
+        }
+    }
+
+    /// Links the entry at `target` itself, refusing when a symlink lies on the way to
+    /// either parent like [`Self::async_rename_resolved`].
     pub async fn async_hard_link(
         &self,
         target: impl AsRef<Path>,
@@ -1849,11 +2001,10 @@ impl CapFilesystem {
         let target = self.relative_path(target.as_ref());
         let link = self.relative_path(link.as_ref());
 
-        let inner = self.get_inner()?;
-        let dst_inner = dst_dir.get_inner()?;
-        inner.hard_link(target, &dst_inner, link)?;
+        let (target_parent, target_name) = self.open_parent_resolved(&target)?;
+        let (link_parent, link_name) = dst_dir.open_parent_resolved(&link)?;
 
-        Ok(())
+        target_parent.hard_link(target_name, &link_parent, link_name)
     }
 
     pub async fn async_read_dir_all(
@@ -1876,14 +2027,10 @@ impl CapFilesystem {
     ) -> Result<AsyncReadDir, std::io::Error> {
         let path = path.as_ref().to_path_buf();
 
-        let ReadDir(read_dir) = self
+        Ok(self
             .blocking(move |filesystem| filesystem.read_dir(path))
-            .await?;
-
-        Ok(AsyncReadDir(
-            Some(read_dir),
-            Some(VecDeque::with_capacity(128)),
-        ))
+            .await?
+            .into())
     }
 
     pub fn read_dir(&self, path: impl AsRef<Path>) -> Result<ReadDir, std::io::Error> {
@@ -1941,6 +2088,51 @@ impl CapFilesystem {
         let path = self.relative_path(path.as_ref());
 
         WalkDir::new(self.clone(), path)
+    }
+
+    /// Like [`Self::walk_dir`], but also returns the resolved path of the directory
+    /// that was opened, which is where the entries walked really are.
+    pub fn walk_dir_resolved(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<(WalkDir, PathBuf), std::io::Error> {
+        let path = self.relative_path(path.as_ref());
+        let (read_dir, resolved) = self.read_dir_resolved(&path)?;
+
+        Ok((
+            WalkDir::from_read_dir(self.clone(), path, read_dir),
+            resolved,
+        ))
+    }
+
+    pub async fn async_walk_dir_resolved(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<(AsyncWalkDir, PathBuf), std::io::Error> {
+        let path = self.relative_path(path.as_ref());
+
+        let (read_dir, resolved) = self
+            .blocking({
+                let path = path.clone();
+
+                move |filesystem| filesystem.read_dir_resolved(&path)
+            })
+            .await?;
+
+        Ok((
+            AsyncWalkDir::from_read_dir(self.clone(), path, read_dir.into()),
+            resolved,
+        ))
+    }
+
+    fn read_dir_resolved(&self, path: &Path) -> Result<(ReadDir, PathBuf), std::io::Error> {
+        let ListingDir(dir) = self.open_listing_dir(path)?;
+        #[cfg(target_os = "linux")]
+        let resolved = self.opened_relative_path(&dir)?;
+        #[cfg(not(target_os = "linux"))]
+        let resolved = self.canonicalize(path)?;
+
+        Ok((ReadDir(dir.entries()?), resolved))
     }
 }
 
@@ -2303,20 +2495,17 @@ mod tests {
             std::fs::write(dir.path().join(parent).join("file"), "x").unwrap();
         }
 
-        let skipped = Arc::new(parking_lot::Mutex::new(None));
+        let skipped = Arc::new(AtomicBool::new(false));
         let mut walker = filesystem
             .walk_dir("tree")
             .unwrap()
             .reversed()
             .with_is_ignored(IsIgnoredFn::from({
+                let root = dir.path().to_path_buf();
                 let skipped = Arc::clone(&skipped);
                 move |file_type: FileType, path: PathBuf| {
-                    if file_type.is_dir() {
-                        let mut skipped = skipped.lock();
-                        if skipped.is_none() {
-                            *skipped = Some(path);
-                            return Some(PathBuf::from("tree/missing"));
-                        }
+                    if file_type.is_dir() && !skipped.swap(true, Ordering::Relaxed) {
+                        std::fs::rename(root.join(&path), root.join("moved")).unwrap();
                     }
                     Some(path)
                 }
@@ -2347,11 +2536,10 @@ mod tests {
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].kind(), std::io::ErrorKind::NotFound);
-        let skipped = skipped.lock().clone().unwrap();
-        assert!(dir.path().join(skipped).join("file").exists());
+        assert!(dir.path().join("moved/file").exists());
         assert_eq!(
             std::fs::read_dir(dir.path().join("tree")).unwrap().count(),
-            1
+            0
         );
     }
 
@@ -2576,9 +2764,11 @@ mod tests {
                 .unwrap()
                 .reversed()
                 .with_is_ignored(IsIgnoredFn::new(|_, path| Some(path), {
+                    let root = dir.path().to_path_buf();
                     let directories = Arc::clone(&directories);
                     let started = Arc::clone(&started);
-                    move |file_type: FileType, path| {
+                    move |file_type: FileType, path: PathBuf| {
+                        let root = root.clone();
                         let directories = Arc::clone(&directories);
                         let started = Arc::clone(&started);
                         async move {
@@ -2590,7 +2780,7 @@ mod tests {
                                 // inside its callback before this one fails to open
                                 started.notified().await;
 
-                                return Some(PathBuf::from("missing"));
+                                std::fs::remove_dir_all(root.join(&path)).unwrap();
                             }
                             Some(path)
                         }
@@ -4092,5 +4282,177 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn relative_path_cow_normalizes_every_spelling_bytewise() -> Result<(), anyhow::Error> {
+        let temp = tempfile::tempdir()?;
+        let fs = tokio_test::block_on(CapFilesystem::new(temp.path()))?;
+
+        for input in [
+            "secret//key.txt",
+            "secret/./key.txt",
+            "/secret//key.txt",
+            "//secret/key.txt",
+            "secret/key.txt/",
+            "secret/key.txt/.",
+            "x/../secret/key.txt",
+        ] {
+            assert_eq!(
+                fs.relative_path_cow(Path::new(input)).as_os_str(),
+                "secret/key.txt",
+                "{input}"
+            );
+
+            let inside = PathBuf::from(format!("{}/{input}", temp.path().display()));
+            assert_eq!(
+                fs.relative_path_cow(&inside).as_os_str(),
+                "secret/key.txt",
+                "{}",
+                inside.display()
+            );
+        }
+
+        Ok(())
+    }
+
+    // CapFilesystem::set_times
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_times_with_a_trailing_slash_acts_on_the_linked_directory() -> Result<(), anyhow::Error> {
+        for path in ["link/", "link/."] {
+            let (dir, filesystem) = temp_filesystem();
+            std::fs::create_dir(dir.path().join("target"))?;
+            std::os::unix::fs::symlink("target", dir.path().join("link"))?;
+            let link_before = mtime(dir.path().join("link"));
+
+            filesystem.set_times(path, new_mtime(), None)?;
+
+            assert_eq!(mtime(dir.path().join("target")), NEW_MTIME, "{path}");
+            assert_eq!(mtime(dir.path().join("link")), link_before, "{path}");
+        }
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn linked_secret_filesystem() -> Result<(tempfile::TempDir, CapFilesystem), anyhow::Error> {
+        let (dir, filesystem) = temp_filesystem();
+        std::fs::create_dir(dir.path().join("secret"))?;
+        std::fs::create_dir(dir.path().join("plain"))?;
+        std::fs::write(dir.path().join("secret/key.txt"), "key")?;
+        std::fs::write(dir.path().join("plain/ok.txt"), "ok")?;
+        std::os::unix::fs::symlink("secret", dir.path().join("link"))?;
+
+        Ok((dir, filesystem))
+    }
+
+    // CapFilesystem::async_rename_resolved
+
+    #[cfg(unix)]
+    #[test]
+    fn async_rename_resolved_refuses_symlinked_parents() -> Result<(), anyhow::Error> {
+        let (dir, filesystem) = linked_secret_filesystem()?;
+
+        tokio_test::block_on(async {
+            for (from, to) in [
+                ("link/key.txt", "plain/stolen.txt"),
+                ("plain/ok.txt", "link/planted.txt"),
+            ] {
+                assert!(
+                    filesystem.async_rename_resolved(from, to).await.is_err(),
+                    "{from} -> {to}"
+                );
+            }
+            assert_eq!(std::fs::read(dir.path().join("secret/key.txt"))?, b"key");
+            assert!(!dir.path().join("secret/planted.txt").exists());
+
+            filesystem
+                .async_rename_resolved("plain/ok.txt", "secret/moved.txt")
+                .await?;
+            assert_eq!(std::fs::read(dir.path().join("secret/moved.txt"))?, b"ok");
+
+            Ok(())
+        })
+    }
+
+    // CapFilesystem::hard_link
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_refuses_symlinked_parents() -> Result<(), anyhow::Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, filesystem) = linked_secret_filesystem()?;
+
+        for (target, link) in [
+            ("link/key.txt", "plain/stolen.txt"),
+            ("plain/ok.txt", "link/planted.txt"),
+        ] {
+            assert!(
+                filesystem.hard_link(target, &filesystem, link).is_err(),
+                "{target} -> {link}"
+            );
+        }
+        assert!(!dir.path().join("plain/stolen.txt").exists());
+        assert!(!dir.path().join("secret/planted.txt").exists());
+
+        filesystem.hard_link("plain/ok.txt", &filesystem, "secret/linked.txt")?;
+        assert_eq!(
+            std::fs::metadata(dir.path().join("secret/linked.txt"))?.ino(),
+            std::fs::metadata(dir.path().join("plain/ok.txt"))?.ino()
+        );
+
+        Ok(())
+    }
+
+    // CapFilesystem::async_quota_copy_checked
+
+    #[cfg(unix)]
+    #[test]
+    fn async_quota_copy_checked_judges_the_opened_source_before_truncating()
+    -> Result<(), anyhow::Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        tokio_test::block_on(async {
+            let (_temp, server) = crate::server::Server::mock_in_tempdir().await;
+            let root = server.filesystem.base_path.clone();
+            std::fs::create_dir(root.join("secret"))?;
+            std::fs::write(root.join("secret/key.txt"), "key")?;
+            std::fs::write(root.join("ok.txt"), "ok")?;
+            std::fs::write(root.join("out.txt"), "previous")?;
+            std::os::unix::fs::symlink("secret", root.join("swapped"))?;
+            let denied = std::fs::metadata(root.join("secret/key.txt"))?.ino();
+
+            let copy = async |source: &'static str| {
+                server
+                    .filesystem
+                    .cap_filesystem
+                    .async_quota_copy_checked(
+                        source,
+                        "out.txt",
+                        &server,
+                        None,
+                        None,
+                        None,
+                        move |source, _| {
+                            anyhow::ensure!(source.metadata()?.ino() != denied, "denied");
+                            Ok(())
+                        },
+                    )
+                    .await
+            };
+
+            for source in ["swapped/key.txt", "secret/key.txt"] {
+                assert!(copy(source).await.is_err(), "{source}");
+                assert_eq!(std::fs::read(root.join("out.txt"))?, b"previous");
+            }
+
+            copy("ok.txt").await?;
+            assert_eq!(std::fs::read(root.join("out.txt"))?, b"ok");
+
+            Ok(())
+        })
     }
 }

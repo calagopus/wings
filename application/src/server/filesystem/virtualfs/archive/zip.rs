@@ -893,12 +893,12 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
 
                     for i in 0..archive.len() {
                         let entry = archive.by_index_raw(i)?;
-                        let name = match entry.enclosed_name() {
-                            Some(name) => name,
+                        let entry_path = match entry.enclosed_name() {
+                            Some(entry_path) => entry_path,
                             None => continue,
                         };
 
-                        let name = match name.strip_prefix(&path) {
+                        let name = match entry_path.strip_prefix(&path) {
                             Ok(name) => name,
                             Err(_) => continue,
                         };
@@ -909,7 +909,7 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
 
                         if (is_ignored)(
                             VirtualZipArchive::zip_entry_to_file_type(&entry),
-                            name.to_path_buf(),
+                            entry_path.to_path_buf(),
                         )
                         .keep()
                         .is_none()
@@ -953,12 +953,12 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
 
                     for i in 0..archive.len() {
                         let entry = archive.by_index(i)?;
-                        let name = match entry.enclosed_name() {
-                            Some(name) => name,
+                        let entry_path = match entry.enclosed_name() {
+                            Some(entry_path) => entry_path,
                             None => continue,
                         };
 
-                        let name = match name.strip_prefix(&path) {
+                        let name = match entry_path.strip_prefix(&path) {
                             Ok(name) => name,
                             Err(_) => continue,
                         };
@@ -969,7 +969,7 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
 
                         if (is_ignored)(
                             VirtualZipArchive::zip_entry_to_file_type(&entry),
-                            name.to_path_buf(),
+                            entry_path.to_path_buf(),
                         )
                         .keep()
                         .is_none()
@@ -1065,9 +1065,9 @@ impl VirtualReadableFilesystem for VirtualZipArchive {
                             continue;
                         }
                         let file_type = VirtualZipArchive::zip_entry_to_file_type(&entry);
-                        let Some(relative) = (is_ignored)(file_type, relative).keep() else {
+                        if (is_ignored)(file_type, name).keep().is_none() {
                             continue;
-                        };
+                        }
                         entries.push((relative, i));
                     }
                     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));

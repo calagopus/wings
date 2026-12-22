@@ -49,14 +49,13 @@ impl<W: Write> Encoder<W> {
         Ok(this)
     }
 
-    pub fn create_directory(&mut self, name: &str, metadata: &Metadata) -> std::io::Result<()> {
+    pub fn create_directory(&mut self, name: &[u8], metadata: &Metadata) -> std::io::Result<()> {
         if !metadata.is_dir() {
             return Err(std::io::Error::other(
                 "pxar: directory metadata must describe a directory",
             ));
         }
 
-        let name = name.as_bytes();
         let file_offset = self.pos;
         self.encode_filename(name)?;
 
@@ -76,11 +75,10 @@ impl<W: Write> Encoder<W> {
     pub fn add_file(
         &mut self,
         metadata: &Metadata,
-        name: &str,
+        name: &[u8],
         size: u64,
         content: &mut dyn Read,
     ) -> std::io::Result<()> {
-        let name = name.as_bytes();
         let file_offset = self.pos;
         self.encode_filename(name)?;
         self.encode_metadata(metadata)?;
@@ -94,10 +92,9 @@ impl<W: Write> Encoder<W> {
     pub fn add_symlink(
         &mut self,
         metadata: &Metadata,
-        name: &str,
+        name: &[u8],
         target: &Path,
     ) -> std::io::Result<()> {
-        let name = name.as_bytes();
         let file_offset = self.pos;
         self.encode_filename(name)?;
         self.encode_metadata(metadata)?;
@@ -163,7 +160,7 @@ impl<W: Write> Encoder<W> {
     }
 
     fn encode_filename(&mut self, name: &[u8]) -> std::io::Result<()> {
-        super::format::validate_filename(name)?;
+        super::format::validate_encodable_filename(name)?;
         self.write_header(super::format::PXAR_FILENAME, name.len() as u64 + 1)?;
         self.write_all(name)?;
         self.write_all(&[0u8])
@@ -275,4 +272,98 @@ fn build_goodbye_table(
     out.extend_from_slice(&tail.to_le_bytes());
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Encoder;
+    use crate::pxar::{EntryKind, Metadata, decoder::Decoder, format::mode::IFLNK};
+    use std::{
+        io::{Cursor, Read},
+        path::{Path, PathBuf},
+    };
+
+    // Encoder
+
+    #[test]
+    fn names_of_255_bytes_round_trip() {
+        let directory = Metadata::dir_builder(0o755).build();
+        let file = Metadata::file_builder(0o644).build();
+        let symlink = Metadata::builder(IFLNK | 0o777).build();
+        let [a, b, c] = ["a", "b", "c"].map(|name| name.repeat(255));
+
+        let mut out = Vec::new();
+        let mut encoder = Encoder::from_std(&mut out, &directory).expect("encoder should start");
+        encoder
+            .add_file(&file, a.as_bytes(), 4, &mut &b"data"[..])
+            .expect("file should be added");
+        encoder
+            .create_directory(b.as_bytes(), &directory)
+            .expect("directory should be added");
+        encoder.finish().expect("directory should finish");
+        encoder
+            .add_symlink(&symlink, c.as_bytes(), Path::new("target"))
+            .expect("symlink should be added");
+        encoder.finish().expect("root should finish");
+        encoder.close().expect("encoder should close");
+
+        let mut decoder = Decoder::from_std(Cursor::new(out)).expect("decoder should start");
+        let mut entries = Vec::new();
+        while let Some(entry) = decoder.next() {
+            let entry = entry.expect("entry should decode");
+            let detail = match entry.kind() {
+                EntryKind::File { .. } => {
+                    let mut contents = String::new();
+                    decoder
+                        .contents()
+                        .expect("contents should be readable")
+                        .expect("file should have contents")
+                        .read_to_string(&mut contents)
+                        .expect("contents should be read");
+                    contents
+                }
+                EntryKind::Symlink(target) => target.as_os_str().to_string_lossy().into_owned(),
+                _ => "directory".to_string(),
+            };
+            entries.push((entry.path().to_path_buf(), detail));
+        }
+
+        let root = PathBuf::from("/");
+        assert_eq!(
+            entries,
+            [
+                (root.clone(), "directory".to_string()),
+                (root.join(a), "data".to_string()),
+                (root.join(b), "directory".to_string()),
+                (root.join(c), "target".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_of_256_bytes_are_refused() {
+        let directory = Metadata::dir_builder(0o755).build();
+        let file = Metadata::file_builder(0o644).build();
+        let symlink = Metadata::builder(IFLNK | 0o777).build();
+        let name = [b'a'; 256];
+
+        let mut out = Vec::new();
+        let mut encoder = Encoder::from_std(&mut out, &directory).expect("encoder should start");
+        let file_refused = encoder
+            .add_file(&file, &name, 4, &mut &b"data"[..])
+            .is_err();
+        let symlink_refused = encoder
+            .add_symlink(&symlink, &name, Path::new("target"))
+            .is_err();
+        let directory_refused = encoder.create_directory(&name, &directory).is_err();
+        if !directory_refused {
+            encoder.finish().expect("directory should finish");
+        }
+        encoder.finish().expect("root should finish");
+        encoder.close().expect("encoder should close");
+
+        assert!(file_refused);
+        assert!(symlink_refused);
+        assert!(directory_refused);
+    }
 }

@@ -173,6 +173,7 @@ mod post {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
             };
+            let source = server.filesystem.async_canonicalize_parent(&source).await;
 
             if ignored
                 .is_ignored_resolved_parent(&server, &source, metadata.file_type)

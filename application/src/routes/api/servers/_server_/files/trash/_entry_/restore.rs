@@ -112,6 +112,12 @@ mod post {
                 None => std::path::PathBuf::from(meta.path.as_str()).join(&inner),
             };
 
+            if ignored.is_ignored(&server, &target, file_type).await {
+                continue;
+            }
+
+            let target = server.filesystem.async_canonicalize_parent(&target).await;
+
             if ignored
                 .is_ignored_resolved(&server, &target, file_type)
                 .await

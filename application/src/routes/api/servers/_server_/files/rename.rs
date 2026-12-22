@@ -98,6 +98,22 @@ mod put {
                 Err(_) => continue,
             };
 
+            let (from, to) = if filesystem.is_primary_server_fs() {
+                if ignored
+                    .is_ignored(&server, &to, from_metadata.file_type)
+                    .await
+                {
+                    continue;
+                }
+
+                (
+                    server.filesystem.async_canonicalize_parent(&from).await,
+                    server.filesystem.async_canonicalize_parent(&to).await,
+                )
+            } else {
+                (from, to)
+            };
+
             if filesystem.is_primary_server_fs()
                 && ignored
                     .is_ignored_resolved_parent(&server, &from, from_metadata.file_type)

@@ -144,19 +144,32 @@ impl IgnoreList {
         frontier: &mut Vec<PathBuf>,
     ) -> Result<bool, std::io::Error> {
         let mut kept_any = false;
-        let mut entries = filesystem.read_dir(directory)?;
+        let mut entries = match filesystem.read_dir(directory) {
+            Ok(entries) => entries,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
 
-        while let Some(entry) = entries.next_entry() {
-            let (file_type, name) = entry?;
+        while let Some(entry) = entries.next() {
+            let entry = entry?;
+            let file_type = entry.file_type().map_or(FileType::Unknown, FileType::from);
+            let path = directory.join(entry.file_name());
 
-            match self.verdict(file_type, directory.join(&name)) {
+            match self.verdict(file_type, path.clone()) {
                 IgnoreVerdict::Keep(path) => {
                     kept_any = true;
                     if file_type.is_dir() {
                         self.frontier_below(filesystem, &path, frontier)?;
                     }
                 }
-                IgnoreVerdict::Skip => frontier.push(directory.join(&name)),
+                IgnoreVerdict::Skip => frontier.push(path),
                 IgnoreVerdict::Descend(path) => {
                     let mark = frontier.len();
                     if self.frontier_below(filesystem, &path, frontier)? {
@@ -954,6 +967,30 @@ mod tests {
             ["game/cache/a/b/x.bin", "game/csgo/addons", "logs"]
         );
         assert!(frontier(&[])?.is_empty());
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_exclusion_frontier_keeps_non_utf8_names_byte_exact() -> Result<(), anyhow::Error> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+
+        let temp = tempfile::tempdir()?;
+        for file in [&b"dir\xff/keep.txt"[..], b"dir\xff/\xfe", b"\xfd/x.bin"] {
+            let file = temp.path().join(path(file));
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, "")?;
+        }
+
+        let filesystem = tokio_test::block_on(CapFilesystem::new(temp.path()))?;
+        let mut frontier =
+            IgnoreList::from_lines(["*", "!keep.txt"])?.exclusion_frontier(&filesystem)?;
+        frontier.sort();
+
+        assert_eq!(frontier, [path(b"dir\xff/\xfe"), path(b"\xfd")]);
 
         Ok(())
     }

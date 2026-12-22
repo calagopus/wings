@@ -255,7 +255,7 @@ impl EntryWriter {
         entry: &Entry,
         read_buffer: &mut [u8],
     ) -> Result<(), anyhow::Error> {
-        let file = self.filesystem.open(&entry.path)?;
+        let file = self.filesystem.open_resolved(&entry.path)?;
 
         let options = if is_incompressible(&file, entry.len, read_buffer).unwrap_or(false) {
             entry.stored()

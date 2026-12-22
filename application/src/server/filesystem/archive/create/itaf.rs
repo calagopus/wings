@@ -6,7 +6,7 @@ use crate::{
         compression::{CompressionLevel, CompressionType, writer::CompressionWriter},
         fixed_reader::FixedReader,
     },
-    server::filesystem::{cap::FileType, virtualfs::IsIgnoredFn},
+    server::filesystem::virtualfs::IsIgnoredFn,
     utils::PortablePermissions,
 };
 use compact_str::ToCompactString;
@@ -61,31 +61,21 @@ pub async fn create_itaf<W: Write + Send + 'static>(
         )?;
 
         for source in sources {
-            let relative = source.as_ref();
-            let source = base.join(relative);
-
-            let source_metadata = match filesystem.symlink_metadata(&source) {
-                Ok(metadata) => metadata,
-                Err(err) => {
-                    tracing::debug!(path = %source.display(), "skipping source while creating itaf archive, failed to read metadata: {err:#}");
-                    continue;
-                }
-            };
-
-            let file_type: FileType = source_metadata.file_type().into();
-            let Some(source) = (is_ignored)(file_type, source).reachable(file_type) else {
+            let Some(source) =
+                super::ResolvedSource::resolve(&filesystem, &base, source.as_ref(), &is_ignored)
+            else {
                 continue;
             };
+            let relative = source.relative.as_path();
+            let source_metadata = &source.metadata;
 
-            let meta = itaf_metadata(&source_metadata);
+            let meta = itaf_metadata(source_metadata);
 
             if source_metadata.is_dir() {
                 let components = path_components(relative);
                 enter_path_components(&mut archive, &components, &meta)?;
 
-                let mut walker = filesystem
-                    .walk_dir(source)?
-                    .with_is_ignored(is_ignored.clone());
+                let mut walker = source.walk(&filesystem)?;
 
                 let mut dir_stack = components
                     .into_iter()
@@ -103,9 +93,8 @@ pub async fn create_itaf<W: Write + Send + 'static>(
 
                     let path = &entry.path;
 
-                    let rel = match path.strip_prefix(&base) {
-                        Ok(r) => r,
-                        Err(_) => continue,
+                    let Some(rel) = source.entry_relative(path) else {
+                        continue;
                     };
 
                     let metadata = match entry.metadata() {
@@ -116,7 +105,7 @@ pub async fn create_itaf<W: Write + Send + 'static>(
                         }
                     };
 
-                    let entry_components = path_components(rel);
+                    let entry_components = path_components(&rel);
                     let entry_dirs =
                         entry_components.get_slice(..entry_components.len().saturating_sub(1))?;
                     let entry_name = match entry_components.last() {
@@ -134,7 +123,7 @@ pub async fn create_itaf<W: Write + Send + 'static>(
 
                         progress.increment_bytes(metadata.len());
                     } else if metadata.is_file() {
-                        let file = filesystem.open(path)?;
+                        let file = filesystem.open_resolved(path)?;
                         let reader = progress.counting_reader(file);
                         let reader =
                             FixedReader::new_with_fixed_bytes(reader, metadata.len() as usize);
@@ -175,7 +164,7 @@ pub async fn create_itaf<W: Write + Send + 'static>(
 
                 enter_path_components(&mut archive, enclosing, &meta)?;
 
-                let file = filesystem.open(&source)?;
+                let file = filesystem.open_resolved(&source.path)?;
                 let reader = progress.counting_reader(file);
                 let reader =
                     FixedReader::new_with_fixed_bytes(reader, source_metadata.len() as usize);
@@ -184,7 +173,7 @@ pub async fn create_itaf<W: Write + Send + 'static>(
                 progress.increment_files();
 
                 exit_path_components(&mut archive, enclosing.len())?;
-            } else if let Ok(link_target) = filesystem.read_link_contents(&source) {
+            } else if let Ok(link_target) = filesystem.read_link_contents(&source.path) {
                 let components = path_components(relative);
                 let name = match components.last() {
                     Some(n) => n.clone(),
@@ -199,7 +188,7 @@ pub async fn create_itaf<W: Write + Send + 'static>(
                     archive.add_symlink(
                         &name,
                         &target,
-                        symlink_targets_dir(&filesystem, &source),
+                        symlink_targets_dir(&filesystem, &source.path),
                         &meta,
                     )?;
                 }

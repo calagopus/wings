@@ -286,7 +286,6 @@ mod post {
                         files_processed: files_processed.clone(),
                     },
                     {
-                        let server = server.clone();
                         let root = root.clone();
                         let files = Arc::new(data.files.clone());
                         let filesystem = filesystem.clone();
@@ -309,7 +308,6 @@ mod post {
                                     .run_multithreaded(
                                         state.config.load().api.file_copy_threads,
                                         AsyncDirectoryStreamWalkFn::from({
-                                            let server = server.clone();
                                             let filesystem = filesystem.clone();
                                             let source_path = Arc::new(root);
                                             let files = Arc::clone(&files);
@@ -321,7 +319,6 @@ mod post {
                                             move |entry: VirtualWalkEntry, stream| {
                                                 let path = entry.path;
 
-                                                let server = server.clone();
                                                 let filesystem = filesystem.clone();
                                                 let source_path = Arc::clone(&source_path);
                                                 let files = Arc::clone(&files);
@@ -360,12 +357,14 @@ mod post {
                                                             destination_filesystem.async_create_dir_all(&parent, None).await?;
                                                         }
 
-                                                        if filesystem.is_primary_server_fs()
+                                                        if let Some(source_filesystem) = filesystem
+                                                            .as_virtual_cap()
+                                                            .filter(|filesystem| filesystem.is_primary_server_fs)
                                                             && destination_filesystem.is_primary_server_fs()
                                                         {
                                                             destination_filesystem
                                                                 .async_quota_copy_from(
-                                                                    &server,
+                                                                    source_filesystem,
                                                                     &source_path,
                                                                     &destination_path,
                                                                     Some(metadata.permissions),

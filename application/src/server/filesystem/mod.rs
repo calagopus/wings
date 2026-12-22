@@ -240,7 +240,8 @@ impl RequestIgnored {
         IsIgnoredFn::from(move |file_type, path: PathBuf| {
             let mut match_path = root.clone();
             match_path.extend(
-                path.components()
+                cap::CapFilesystem::resolve_path(&path)
+                    .components()
                     .filter(|component| matches!(component, std::path::Component::Normal(_))),
             );
 
@@ -1623,32 +1624,7 @@ impl Filesystem {
         #[cfg(not(unix))]
         let same_file = false;
 
-        let old_parent = self
-            .async_canonicalize(match old_path.parent() {
-                Some(parent) => parent,
-                None => return Err(anyhow::anyhow!("failed to get old path parent")),
-            })
-            .await
-            .unwrap_or_default();
-        let new_parent = self
-            .async_canonicalize(match new_path.parent() {
-                Some(parent) => parent,
-                None => return Err(anyhow::anyhow!("failed to get new path parent")),
-            })
-            .await
-            .unwrap_or_default();
-
-        let abs_old_path = old_parent.join(match old_path.file_name() {
-            Some(name) => name,
-            None => return Err(anyhow::anyhow!("failed to get old path file name")),
-        });
-        let abs_new_path = new_parent.join(match new_path.file_name() {
-            Some(name) => name,
-            None => return Err(anyhow::anyhow!("failed to get new path file name")),
-        });
-
-        self.async_rename(&old_path, &self.cap_filesystem, &new_path)
-            .await?;
+        self.async_rename_resolved(&old_path, &new_path).await?;
 
         if same_file {
             return Ok(());
@@ -1657,10 +1633,10 @@ impl Filesystem {
         if is_dir {
             let mut disk_usage = self.disk_usage.write().await;
 
-            let path = disk_usage.remove_path(&abs_old_path);
+            let path = disk_usage.remove_path(&old_path);
             if let Some(path) = path {
                 disk_usage.add_directory(
-                    &abs_new_path
+                    &new_path
                         .components()
                         .map(|c| c.as_os_str().to_string_lossy().to_string())
                         .collect::<Vec<_>>(),
@@ -1682,12 +1658,13 @@ impl Filesystem {
             };
 
             self.async_allocate_in_path(
-                &old_parent,
+                old_path.parent().unwrap_or(Path::new("")),
                 usage::SpaceDelta::new(-moved.logical, -moved.physical),
                 true,
             )
             .await;
-            self.async_allocate_in_path(&new_parent, added, true).await;
+            self.async_allocate_in_path(new_path.parent().unwrap_or(Path::new("")), added, true)
+                .await;
         }
 
         self.uploads.forget(&old_path, &self.cap_filesystem).await;
@@ -1707,10 +1684,14 @@ impl Filesystem {
         destination_filesystem: Arc<dyn VirtualWritableFilesystem>,
     ) -> Result<(), anyhow::Error> {
         if metadata.file_type.is_file() {
-            if filesystem.is_primary_server_fs() && destination_filesystem.is_primary_server_fs() {
+            if let Some(source_filesystem) = filesystem
+                .as_virtual_cap()
+                .filter(|filesystem| filesystem.is_primary_server_fs)
+                && destination_filesystem.is_primary_server_fs()
+            {
                 destination_filesystem
                     .async_quota_copy_from(
-                        filesystem.backing_server(),
+                        source_filesystem,
                         &path,
                         &destination_path,
                         Some(metadata.permissions),
@@ -1784,15 +1765,19 @@ impl Filesystem {
                 Default::default()
             };
             let threads = server.app_state.config.load().api.file_copy_threads;
-            let quota_copy = filesystem.is_primary_server_fs()
-                && destination_filesystem.is_primary_server_fs()
-                && filesystem.backing_server().uuid == destination_filesystem.backing_server().uuid;
+            let quota_source = filesystem
+                .as_virtual_cap()
+                .filter(|filesystem| {
+                    filesystem.is_primary_server_fs
+                        && destination_filesystem.is_primary_server_fs()
+                        && filesystem.server.uuid == destination_filesystem.backing_server().uuid
+                })
+                .cloned();
 
-            if quota_copy {
+            if let Some(source_filesystem) = quota_source {
                 let (guard, listener) = AbortGuard::new();
 
                 let copy_entry = {
-                    let server = server.clone();
                     let filesystem = filesystem.clone();
                     let source_path = path.clone();
                     let destination_filesystem = destination_filesystem.clone();
@@ -1836,7 +1821,7 @@ impl Filesystem {
                             }
 
                             destination_filesystem.quota_copy_from(
-                                &server,
+                                &source_filesystem,
                                 &path,
                                 &destination_path,
                                 Some(metadata.permissions),
@@ -4431,6 +4416,112 @@ mod tests {
                     .map(|info| info.relative_target)
                     .collect();
             assert_eq!(targets, [PathBuf::from("plugins"), PathBuf::from("mods")]);
+        });
+    }
+
+    // RequestIgnored
+    #[test]
+    fn every_spelling_inside_a_mount_is_judged_as_the_file_it_reaches() {
+        crate::server::Server::with_mock(|server| async move {
+            let source = mount_mods(&server).await;
+            let requested = RequestIgnored::compile(&["mods/secret.jar"]).unwrap();
+
+            for (denylist, ignored) in [
+                (&[][..], requested),
+                (&["mods/secret.jar"][..], RequestIgnored::default()),
+            ] {
+                server.filesystem.update_ignored(denylist).await;
+
+                let (root, readable) = readable_in_mount(&server, "mods", &ignored).await;
+                let (writable_root, writable) = server
+                    .filesystem
+                    .resolve_writable_fs_ignoring(&server, "mods", &ignored)
+                    .await;
+                for denied in [
+                    PathBuf::from("sub/../secret.jar"),
+                    source.path().join("secret.jar"),
+                ] {
+                    assert!(
+                        readable
+                            .async_read_file(&root.join(&denied), None)
+                            .await
+                            .is_err(),
+                        "{denylist:?} {}",
+                        denied.display()
+                    );
+                    assert!(
+                        writable
+                            .async_remove_file(&writable_root.join(&denied))
+                            .await
+                            .is_err(),
+                        "{denylist:?} {}",
+                        denied.display()
+                    );
+                }
+
+                assert_eq!(
+                    std::fs::read(source.path().join("secret.jar")).unwrap(),
+                    b"secret"
+                );
+                assert!(
+                    readable
+                        .async_read_file(&root.join("sub/../ok.jar"), None)
+                        .await
+                        .is_ok(),
+                    "{denylist:?}"
+                );
+            }
+        });
+    }
+
+    // Filesystem::rename_path
+    #[cfg(unix)]
+    #[test]
+    fn rename_path_refuses_symlinked_parents_and_moves_usage_otherwise() {
+        crate::server::Server::with_mock(|server| async move {
+            let root = server.filesystem.base_path.to_path_buf();
+            std::fs::create_dir(root.join("secret")).unwrap();
+            std::fs::create_dir(root.join("tree")).unwrap();
+            std::fs::write(root.join("secret/key.txt"), b"key").unwrap();
+            std::fs::write(root.join("tree/own.txt"), b"own").unwrap();
+            std::os::unix::fs::symlink("secret", root.join("peek")).unwrap();
+            server
+                .filesystem
+                .disk_usage
+                .write()
+                .await
+                .update_size(Path::new("tree"), usage::SpaceDelta::from(10));
+
+            for (from, to) in [
+                ("peek/key.txt", "stolen.txt"),
+                ("tree/own.txt", "peek/planted.txt"),
+            ] {
+                assert!(
+                    server
+                        .filesystem
+                        .rename_path(from, to, RenameParents::Require)
+                        .await
+                        .is_err(),
+                    "{from} -> {to}"
+                );
+            }
+            assert_eq!(std::fs::read(root.join("secret/key.txt")).unwrap(), b"key");
+            assert_eq!(std::fs::read(root.join("tree/own.txt")).unwrap(), b"own");
+
+            server
+                .filesystem
+                .rename_path("tree", "moved", RenameParents::Require)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(root.join("moved/own.txt")).unwrap(), b"own");
+            let usage = server.filesystem.disk_usage.read().await;
+            assert!(usage.get_size(Path::new("tree")).is_none());
+            assert_eq!(
+                usage
+                    .get_size(Path::new("moved"))
+                    .map(|space| space.get_logical()),
+                Some(10)
+            );
         });
     }
 }

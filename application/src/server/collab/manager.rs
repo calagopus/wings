@@ -1,7 +1,10 @@
 use super::{CollabConflict, CollabError, CollabParticipant, CollabSaved, CollabSyncMeta};
 use crate::server::{
     activity::{Activity, ActivityEvent},
-    filesystem::{cap::FileType, virtualfs::VirtualWritableFilesystem},
+    filesystem::{
+        cap::FileType,
+        virtualfs::{IsIgnoredFn, VirtualWritableFilesystem},
+    },
     permissions::{Permission, Permissions},
     websocket::{
         ServerWebsocketHandler, TargetedWebsocketMessage, WebsocketEvent, WebsocketMessage,
@@ -79,10 +82,18 @@ fn is_plain_text_update(update: &[u8]) -> bool {
 
     fn blocks(cursor: &mut Cursor) -> Option<()> {
         let clients: u32 = cursor.read_var().ok()?;
+        let mut seen_clients = HashSet::new();
         for _ in 0..clients {
             let blocks: u32 = cursor.read_var().ok()?;
-            cursor.read_var::<u64>().ok()?;
+            let client = cursor.read_var::<u64>().ok()?;
+            if !seen_clients.insert(client) {
+                return None;
+            }
             let mut clock = u64::from(cursor.read_var::<u32>().ok()?);
+
+            if clock > i32::MAX as u64 {
+                return None;
+            }
 
             for _ in 0..blocks {
                 let info = cursor.read_u8().ok()?;
@@ -114,7 +125,7 @@ fn is_plain_text_update(update: &[u8]) -> bool {
                 };
 
                 clock = clock.checked_add(len)?;
-                if clock > u64::from(u32::MAX) {
+                if clock > i32::MAX as u64 {
                     return None;
                 }
             }
@@ -131,7 +142,7 @@ fn is_plain_text_update(update: &[u8]) -> bool {
             for _ in 0..ranges {
                 let clock = u64::from(cursor.read_var::<u32>().ok()?);
                 let len = u64::from(cursor.read_var::<u32>().ok()?);
-                if clock + len > u64::from(u32::MAX) {
+                if clock + len > i32::MAX as u64 {
                     return None;
                 }
             }
@@ -642,7 +653,7 @@ impl CollabManager {
         }
 
         let path = root.join(file_name);
-        let key = server.filesystem.diff_key(&path).await;
+        let resolved = server.filesystem.diff_key(&path).await;
         if server
             .filesystem
             .async_is_ignored(&path, FileType::File)
@@ -653,13 +664,24 @@ impl CollabManager {
                 .await
             || server
                 .user_permissions
-                .async_is_ignored(server, user_uuid, &key, FileType::File)
+                .async_is_ignored(server, user_uuid, &resolved, FileType::File)
                 .await
         {
             return Err(CollabError::User("file not found"));
         }
 
-        Ok((path, key.to_string_lossy().to_compact_string(), filesystem))
+        let filesystem = filesystem
+            .as_virtual_cap()
+            .ok_or(CollabError::User("file not found"))?
+            .clone()
+            .with_is_ignored(IsIgnoredFn::from({
+                let resolved = resolved.clone();
+
+                move |_, path: PathBuf| (path == resolved).then_some(path)
+            }));
+        let key = resolved.to_string_lossy().to_compact_string();
+
+        Ok((resolved, key, Arc::new(filesystem)))
     }
 
     async fn read_content(
@@ -1040,6 +1062,14 @@ impl CollabManager {
 
             key
         };
+
+        if server
+            .user_permissions
+            .async_is_ignored(server, user_uuid, key.as_str(), FileType::File)
+            .await
+        {
+            return Err(CollabError::User("file not found"));
+        }
 
         let session = self
             .sessions
@@ -1661,6 +1691,34 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_gate_rejects_updates_that_crash_apply_update() {
+        // a normal plain-text update is still accepted
+        let (_client, _text, updates) = client_updates(&[(0, "hello")]);
+        assert!(is_plain_text_update(&updates[0]));
+
+        // REDACTED COMMENT FOR SECURITY
+        let out_of_range_clock = [
+            1, 1, 7, 240, 255, 255, 255, 15, 4, 1, 7, b'c', b'o', b'n', b't', b'e', b'n', b't', 1,
+            b'b', 0,
+        ];
+        assert!(!is_plain_text_update(&out_of_range_clock));
+
+        // the same block at an allowed clock still passes, so the bound is not over-broad
+        let in_range_clock = [
+            1, 1, 7, 0, 4, 1, 7, b'c', b'o', b'n', b't', b'e', b'n', b't', 1, b'b', 0,
+        ];
+        assert!(is_plain_text_update(&in_range_clock));
+
+        // client 7 appearing in two sections of one update (the duplicate-client shape)
+        // is rejected before it reaches apply_update
+        let duplicate_client = [
+            2, 1, 7, 0, 4, 1, 7, b'c', b'o', b'n', b't', b'e', b'n', b't', 1, b'a', 1, 7, 0, 4, 1,
+            7, b'c', b'o', b'n', b't', b'e', b'n', b't', 1, b'b', 0,
+        ];
+        assert!(!is_plain_text_update(&duplicate_client));
+    }
+
+    #[test]
     fn resync_diff_repairs_a_document_that_dropped_an_update() {
         let (client, text, updates) = client_updates(&[(0, "aaa"), (3, "bbb"), (6, "ccc")]);
 
@@ -1988,5 +2046,67 @@ mod tests {
         }
 
         assert!(!is_plain_text_update(&update));
+    }
+
+    // CollabManager::resolve
+    #[cfg(unix)]
+    #[test]
+    fn resolved_filesystem_does_not_follow_a_retargeted_path() -> Result<(), anyhow::Error> {
+        use crate::server::permissions::{Permission, Permissions};
+
+        tokio_test::block_on(async {
+            for retargeted in ["alias", "safe"] {
+                let (_temp, server) = crate::server::Server::mock_in_tempdir().await;
+                let root = server.filesystem.base_path.to_path_buf();
+                std::fs::create_dir(root.join("config"))?;
+                std::fs::create_dir(root.join("safe"))?;
+                std::fs::write(root.join("config/settings.yml"), "hidden")?;
+                std::fs::write(root.join("safe/settings.yml"), "visible")?;
+                std::os::unix::fs::symlink("safe", root.join("alias"))?;
+
+                let user = uuid::Uuid::new_v4();
+                server.user_permissions.set_pushed_permissions(
+                    user,
+                    Permissions::from_list(&[
+                        Permission::WebsocketConnect,
+                        Permission::FileReadContent,
+                        Permission::FileUpdate,
+                    ]),
+                    Some(&["config/settings.yml"][..]),
+                );
+
+                let Ok((path, key, filesystem)) = server
+                    .collab
+                    .resolve(&server, user, "alias/settings.yml")
+                    .await
+                else {
+                    anyhow::bail!("allowed file was refused");
+                };
+                let read = async || {
+                    CollabManager::read_content(&filesystem, &path, 1024)
+                        .await
+                        .ok()
+                        .map(|content| content.text)
+                };
+                assert_eq!(key, "safe/settings.yml");
+                assert_eq!(read().await.as_deref(), Some("visible"));
+
+                std::fs::rename(root.join(retargeted), root.join("moved"))?;
+                std::os::unix::fs::symlink("config", root.join(retargeted))?;
+
+                assert_ne!(read().await.as_deref(), Some("hidden"), "{retargeted}");
+                if let Ok(mut file) = filesystem.async_create_file(&path).await {
+                    tokio::io::AsyncWriteExt::write_all(&mut file, b"overwritten").await?;
+                    tokio::io::AsyncWriteExt::shutdown(&mut file).await?;
+                }
+                assert_eq!(
+                    std::fs::read(root.join("config/settings.yml"))?,
+                    b"hidden",
+                    "{retargeted}"
+                );
+            }
+
+            Ok(())
+        })
     }
 }

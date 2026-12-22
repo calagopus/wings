@@ -422,6 +422,11 @@ impl Server {
         (temp, server)
     }
 
+    #[cfg(all(test, unix))]
+    pub fn mock_state(&self) -> crate::routes::State {
+        Arc::clone(&self.app_state)
+    }
+
     #[cfg(test)]
     pub fn with_mock<F: FnOnce(Self) -> Fut, Fut: Future<Output = ()>>(f: F) {
         tokio_test::block_on(async {

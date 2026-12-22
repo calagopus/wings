@@ -243,6 +243,18 @@ impl ServerFile {
         file.sync_all()
     }
 
+    /// Reads up to `limit` bytes of the opened file itself, even when it was only opened
+    /// for writing or its path names something else by now.
+    #[cfg(target_os = "linux")]
+    pub fn read_opened(&self, limit: u64) -> std::io::Result<Vec<u8>> {
+        let file = std::fs::File::open(super::cap::proc_fd_path(self.file()?))?;
+
+        let mut content = Vec::new();
+        file.take(limit).read_to_end(&mut content)?;
+
+        Ok(content)
+    }
+
     pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
         let file = self.file()?;
 

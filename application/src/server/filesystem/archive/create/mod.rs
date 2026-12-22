@@ -6,13 +6,13 @@ use crate::{
     },
     server::filesystem::{
         archive::ArchiveFormat,
-        cap::{CapFilesystem, FileType},
+        cap::{CapFilesystem, FileType, WalkDir},
         virtualfs::IsIgnoredFn,
     },
 };
 use std::{
     io::{Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -110,6 +110,78 @@ fn entry_name(path: &Path) -> String {
     name.into_owned()
 }
 
+struct ResolvedSource {
+    relative: PathBuf,
+    path: PathBuf,
+    metadata: cap_std::fs::Metadata,
+    kept: bool,
+    is_ignored: IsIgnoredFn,
+}
+
+impl ResolvedSource {
+    fn resolve(
+        filesystem: &CapFilesystem,
+        base: &Path,
+        source: &Path,
+        is_ignored: &IsIgnoredFn,
+    ) -> Option<Self> {
+        let requested = filesystem.relative_path(&base.join(source));
+        let Ok(relative) = requested.strip_prefix(base) else {
+            tracing::debug!(path = %requested.display(), "skipping source while creating archive, not under the archive root");
+            return None;
+        };
+
+        let resolved = if relative.as_os_str().is_empty() {
+            filesystem.canonicalize(&requested)
+        } else {
+            filesystem.try_canonicalize_parent(&requested)
+        };
+        let (path, metadata) = match resolved
+            .and_then(|path| Ok((filesystem.symlink_metadata(&path)?, path)))
+        {
+            Ok((metadata, path)) => (path, metadata),
+            Err(err) => {
+                tracing::debug!(path = %requested.display(), "skipping source while creating archive, failed to read metadata: {err:#}");
+                return None;
+            }
+        };
+
+        let is_ignored = if path == requested {
+            is_ignored.clone()
+        } else {
+            is_ignored
+                .clone()
+                .merge(is_ignored.clone().remapped(path.clone(), requested.clone()))
+        };
+
+        let file_type: FileType = metadata.file_type().into();
+        let verdict = (is_ignored)(file_type, path);
+        let kept = verdict.is_kept();
+
+        Some(Self {
+            relative: relative.to_path_buf(),
+            path: verdict.reachable(file_type)?,
+            metadata,
+            kept,
+            is_ignored,
+        })
+    }
+
+    fn walk(&self, filesystem: &CapFilesystem) -> Result<WalkDir, std::io::Error> {
+        let (walker, resolved) = filesystem.walk_dir_resolved(&self.path)?;
+        if resolved != self.path {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+
+        Ok(walker.with_is_ignored(self.is_ignored.clone()))
+    }
+
+    /// The name an entry walked from this source gets in the archive.
+    fn entry_relative(&self, path: &Path) -> Option<PathBuf> {
+        Some(self.relative.join(path.strip_prefix(&self.path).ok()?))
+    }
+}
+
 fn walk_sources(
     filesystem: &CapFilesystem,
     base: &Path,
@@ -118,35 +190,20 @@ fn walk_sources(
     mut visit: impl FnMut(&Path, &Path, &cap_std::fs::Metadata) -> Result<(), anyhow::Error>,
 ) -> Result<(), anyhow::Error> {
     for source in sources {
-        let relative = source.as_ref();
-        let source = base.join(relative);
-
-        let source_metadata = match filesystem.symlink_metadata(&source) {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                tracing::debug!(path = %source.display(), "skipping source while creating archive, failed to read metadata: {err:#}");
-                continue;
-            }
-        };
-
-        let file_type: FileType = source_metadata.file_type().into();
-        let verdict = (is_ignored)(file_type, source);
-        let kept = verdict.is_kept();
-        let Some(source) = verdict.reachable(file_type) else {
+        let Some(source) = ResolvedSource::resolve(filesystem, base, source.as_ref(), is_ignored)
+        else {
             continue;
         };
 
-        if kept {
-            visit(relative, &source, &source_metadata)?;
+        if source.kept && !source.relative.as_os_str().is_empty() {
+            visit(&source.relative, &source.path, &source.metadata)?;
         }
 
-        if !source_metadata.is_dir() {
+        if !source.metadata.is_dir() {
             continue;
         }
 
-        let mut walker = filesystem
-            .walk_dir(&source)?
-            .with_is_ignored(is_ignored.clone());
+        let mut walker = source.walk(filesystem)?;
 
         while let Some(entry) = walker.next_entry() {
             let entry = match entry {
@@ -159,7 +216,7 @@ fn walk_sources(
                 }
             };
 
-            let Ok(relative) = entry.path.strip_prefix(base) else {
+            let Some(relative) = source.entry_relative(&entry.path) else {
                 continue;
             };
 
@@ -171,7 +228,7 @@ fn walk_sources(
                 }
             };
 
-            visit(relative, &entry.path, &metadata)?;
+            visit(&relative, &entry.path, &metadata)?;
         }
     }
 
@@ -267,5 +324,204 @@ impl ArchiveProgress {
             .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
 
         AsyncCountingReader::new_with_bytes_read(reader, counter)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{io::compression::CompressionType, server::filesystem::ignore_list::IgnoreList};
+    use std::io::Cursor;
+
+    const FORMATS: [&str; 6] = ["tar", "zip", "zip streaming", "7z", "itaf", "pxar"];
+
+    /// The bytes to search for entry names, every format but 7z stores them verbatim.
+    async fn archive_names(
+        format: &str,
+        filesystem: CapFilesystem,
+        base: &str,
+        source: &'static str,
+        is_ignored: IsIgnoredFn,
+    ) -> Result<Vec<u8>, anyhow::Error> {
+        let destination = Cursor::new(Vec::new());
+        let base = Path::new(base);
+        let sources = vec![source];
+        let progress = ArchiveProgress::default();
+        let compression_level = CompressionLevel::BestSpeed;
+        let zip_options = CreateZipOptions {
+            compression_level,
+            threads: 1,
+        };
+
+        let bytes = match format {
+            "tar" => {
+                let options = CreateTarOptions {
+                    compression_type: CompressionType::None,
+                    compression_level,
+                    threads: 1,
+                };
+                create_tar(
+                    filesystem,
+                    destination,
+                    base,
+                    sources,
+                    progress,
+                    is_ignored,
+                    options,
+                )
+                .await?
+            }
+            "zip" => {
+                create_zip(
+                    filesystem,
+                    destination,
+                    base,
+                    sources,
+                    progress,
+                    is_ignored,
+                    zip_options,
+                )
+                .await?
+            }
+            "zip streaming" => {
+                create_zip_streaming(
+                    filesystem,
+                    destination,
+                    base,
+                    sources,
+                    progress,
+                    is_ignored,
+                    zip_options,
+                )
+                .await?
+            }
+            "7z" => {
+                let options = Create7zOptions {
+                    compression_level,
+                    threads: 1,
+                };
+                let mut archive = create_7z(
+                    filesystem,
+                    destination,
+                    base,
+                    sources,
+                    progress,
+                    is_ignored,
+                    options,
+                )
+                .await?;
+                archive.set_position(0);
+                let archive =
+                    sevenz_rust2::Archive::read(&mut archive, &sevenz_rust2::Password::empty())?;
+                let names: Vec<&str> = archive.files.iter().map(|file| file.name()).collect();
+
+                return Ok(names.join("\n").into_bytes());
+            }
+            "itaf" => {
+                let options = CreateItafOptions {
+                    compression_type: CompressionType::None,
+                    compression_level,
+                    threads: 1,
+                    crc_enabled: false,
+                };
+                create_itaf(
+                    filesystem,
+                    destination,
+                    base,
+                    sources,
+                    progress,
+                    is_ignored,
+                    options,
+                )
+                .await?
+            }
+            "pxar" => {
+                let options = CreatePxarOptions {
+                    catalog_archive_name: "root.pxar.didx".to_string(),
+                };
+                create_pxar(
+                    filesystem,
+                    destination,
+                    base,
+                    sources,
+                    progress,
+                    is_ignored,
+                    options,
+                )
+                .await?
+                .0
+            }
+            _ => anyhow::bail!("unknown format {format}"),
+        };
+
+        Ok(bytes.into_inner())
+    }
+
+    fn contains(bytes: &[u8], needle: &str) -> bool {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    // create_tar, create_zip, create_zip_streaming, create_7z, create_itaf, create_pxar
+    #[test]
+    fn denied_sources_are_left_out_however_they_are_named() -> Result<(), anyhow::Error> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for dir in ["secret/hidden", "secret/mixed", "x"] {
+            std::fs::create_dir_all(root.join(dir))?;
+        }
+        for file in [
+            "secret/denied.txt",
+            "secret/hidden/denied.txt",
+            "secret/mixed/denied.txt",
+            "secret/mixed/allowed.txt",
+        ] {
+            std::fs::write(root.join(file), "contents")?;
+        }
+        std::os::unix::fs::symlink("secret", root.join("peek"))?;
+
+        let is_ignored = IsIgnoredFn::from(IgnoreList::from_lines([
+            "/secret/denied.txt",
+            "/secret/hidden",
+            "/secret/mixed/denied.txt",
+        ])?);
+
+        tokio_test::block_on(async {
+            let filesystem = CapFilesystem::new(root).await?;
+
+            for format in FORMATS {
+                for (base, source) in [
+                    ("", "peek/denied.txt"),
+                    ("", "peek/hidden"),
+                    ("", "peek/hidden/denied.txt"),
+                    ("", "x/../secret/denied.txt"),
+                    ("", "secret//denied.txt"),
+                    ("", "secret/./denied.txt"),
+                    ("peek", "denied.txt"),
+                ] {
+                    let names =
+                        archive_names(format, filesystem.clone(), base, source, is_ignored.clone())
+                            .await?;
+                    assert!(
+                        !contains(&names, "denied.txt"),
+                        "{format}: {source} in {base:?}"
+                    );
+                }
+
+                for (base, source, requested) in
+                    [("", "peek/mixed", "peek"), ("peek", "mixed", "mixed")]
+                {
+                    let names =
+                        archive_names(format, filesystem.clone(), base, source, is_ignored.clone())
+                            .await?;
+                    assert!(!contains(&names, "denied.txt"), "{format}: {source}");
+                    assert!(contains(&names, "allowed.txt"), "{format}: {source}");
+                    assert!(contains(&names, requested), "{format}: {source}");
+                }
+            }
+
+            Ok(())
+        })
     }
 }

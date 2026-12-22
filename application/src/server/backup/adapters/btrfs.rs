@@ -175,6 +175,31 @@ impl BtrfsBackup {
         best
     }
 
+    /// Whether the received stream left only the subvolume. A hostile one can place links
+    /// next to it.
+    pub fn is_only_subvolume(backup_path: &Path) -> bool {
+        std::fs::symlink_metadata(backup_path.join("subvolume")).is_ok_and(|m| m.is_dir())
+            && std::fs::read_dir(backup_path).is_ok_and(|entries| entries.count() == 1)
+    }
+
+    pub fn remove_received(backup_path: &Path) {
+        for entry in std::fs::read_dir(backup_path)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                std::process::Command::new("btrfs")
+                    .args(["subvolume", "delete"])
+                    .arg(entry.path())
+                    .output()
+                    .ok();
+            }
+        }
+
+        std::fs::remove_dir_all(backup_path).ok();
+    }
+
     pub async fn cleanup_send_dir(send_dir: &Path) {
         let send_path = send_dir.join("subvolume");
 
@@ -583,5 +608,44 @@ impl BackupCleanExt for BtrfsBackup {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    // BtrfsBackup::is_only_subvolume
+    #[test]
+    fn only_a_lone_real_subvolume_directory_is_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+
+        let check = |name: &str, fill: &dyn Fn(&Path)| {
+            let backup_path = temp.path().join(name);
+            std::fs::create_dir(&backup_path).unwrap();
+            fill(&backup_path);
+
+            BtrfsBackup::is_only_subvolume(&backup_path)
+        };
+
+        assert!(check("lone", &|dir| {
+            std::fs::create_dir(dir.join("subvolume")).unwrap();
+        }));
+        assert!(!check("empty", &|_| {}));
+        assert!(!check("file", &|dir| {
+            std::fs::write(dir.join("subvolume"), "").unwrap();
+        }));
+        assert!(!check("link", &|dir| {
+            std::os::unix::fs::symlink(&outside, dir.join("subvolume")).unwrap();
+        }));
+        assert!(!check("other-name", &|dir| {
+            std::fs::create_dir(dir.join("other")).unwrap();
+        }));
+        assert!(!check("sibling", &|dir| {
+            std::fs::create_dir(dir.join("subvolume")).unwrap();
+            std::os::unix::fs::symlink(outside.join("cron"), dir.join("ignored")).unwrap();
+        }));
     }
 }

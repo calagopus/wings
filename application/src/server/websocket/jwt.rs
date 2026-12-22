@@ -1,10 +1,14 @@
 use super::{WebsocketEvent, WebsocketJwtPayload, WebsocketMessage};
-use crate::server::{
-    permissions::{Permission, TokenVerdict},
-    websocket::ServerWebsocketHandler,
+use crate::{
+    payload::MAX_MSGPACK_NESTING_DEPTH,
+    server::{
+        permissions::{Permission, TokenVerdict},
+        websocket::ServerWebsocketHandler,
+    },
 };
 use axum::extract::ws::Message;
 use compact_str::ToCompactString;
+use serde::Deserialize;
 use std::sync::Arc;
 
 pub enum JwtError {
@@ -45,18 +49,23 @@ pub async fn handle_jwt(
                 return Ok(None);
             }
         },
-        Message::Binary(bin) => match rmp_serde::from_slice(&bin) {
-            Ok(msg) => msg,
-            Err(err) => {
-                tracing::debug!(
-                    server = %server.uuid,
-                    "failed to deserialize websocket binary message: {:?}",
-                    err
-                );
+        Message::Binary(bin) => {
+            let mut de = rmp_serde::Deserializer::from_read_ref(&bin);
+            de.set_max_depth(MAX_MSGPACK_NESTING_DEPTH);
 
-                return Ok(None);
+            match WebsocketMessage::deserialize(&mut de) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    tracing::debug!(
+                        server = %server.uuid,
+                        "failed to deserialize websocket binary message: {:?}",
+                        err
+                    );
+
+                    return Ok(None);
+                }
             }
-        },
+        }
         _ => return Err(JwtError::Misc(anyhow::anyhow!("invalid message type"))),
     };
 

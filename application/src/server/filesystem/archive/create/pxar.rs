@@ -5,16 +5,20 @@ use crate::{
         abort::{AbortGuard, AbortWriter},
         fixed_reader::FixedReader,
     },
-    server::filesystem::{cap::FileType, virtualfs::IsIgnoredFn},
+    server::filesystem::virtualfs::IsIgnoredFn,
     utils::PortablePermissions,
 };
-use compact_str::ToCompactString;
 use pbs_client::{
     catalog::CatalogWriter,
-    pxar::{Metadata, encoder::Encoder, format::mode::IFLNK},
+    osstr::os_str_as_bytes,
+    pxar::{
+        Metadata,
+        encoder::Encoder,
+        format::{mode::IFLNK, validate_encodable_filename},
+    },
 };
 use std::{
-    borrow::Cow,
+    ffi::{OsStr, OsString},
     io::{Read, Write},
     path::Path,
     time::Duration,
@@ -62,12 +66,13 @@ impl<W: Write> PxarBuilder<W> {
         Ok(Self { encoder, catalog })
     }
 
-    fn enter_dir(&mut self, name: &str, meta: &PxarMeta) -> std::io::Result<()> {
+    fn enter_dir(&mut self, name: &OsStr, meta: &PxarMeta) -> std::io::Result<()> {
+        let name = os_str_as_bytes(name);
         let metadata = Metadata::dir_builder(perm_bits(meta.mode))
             .mtime_unix(Duration::from_secs(meta.mtime))
             .build();
-        self.encoder.create_directory(name, &metadata)?;
-        self.catalog.start_directory(name.as_bytes());
+        self.encoder.create_directory(&name, &metadata)?;
+        self.catalog.start_directory(&name);
         Ok(())
     }
 
@@ -79,26 +84,27 @@ impl<W: Write> PxarBuilder<W> {
 
     fn add_file(
         &mut self,
-        name: &str,
+        name: &OsStr,
         meta: &PxarMeta,
         size: u64,
         content: &mut dyn Read,
     ) -> std::io::Result<()> {
+        let name = os_str_as_bytes(name);
         let metadata = Metadata::file_builder(perm_bits(meta.mode))
             .mtime_unix(Duration::from_secs(meta.mtime))
             .build();
-        self.encoder.add_file(&metadata, name, size, content)?;
-        self.catalog
-            .add_file(name.as_bytes(), size, meta.mtime as i64)?;
+        self.encoder.add_file(&metadata, &name, size, content)?;
+        self.catalog.add_file(&name, size, meta.mtime as i64)?;
         Ok(())
     }
 
-    fn add_symlink(&mut self, name: &str, target: &Path, meta: &PxarMeta) -> std::io::Result<()> {
+    fn add_symlink(&mut self, name: &OsStr, target: &Path, meta: &PxarMeta) -> std::io::Result<()> {
+        let name = os_str_as_bytes(name);
         let metadata = Metadata::builder(IFLNK | perm_bits(meta.mode))
             .mtime_unix(Duration::from_secs(meta.mtime))
             .build();
-        self.encoder.add_symlink(&metadata, name, target)?;
-        self.catalog.add_symlink(name.as_bytes())?;
+        self.encoder.add_symlink(&metadata, &name, target)?;
+        self.catalog.add_symlink(&name)?;
         Ok(())
     }
 
@@ -127,35 +133,30 @@ pub async fn create_pxar<W: Write + Send + 'static>(
         let mut archive = PxarBuilder::new(writer, &options.catalog_archive_name)?;
 
         for source in sources {
-            let relative = source.as_ref();
-            let source = base.join(relative);
-
-            let source_metadata = match filesystem.symlink_metadata(&source) {
-                Ok(metadata) => metadata,
-                Err(err) => {
-                    tracing::debug!(path = %source.display(), "skipping source while creating pxar archive, failed to read metadata: {err:#}");
-                    continue;
-                }
-            };
-
-            let file_type: FileType = source_metadata.file_type().into();
-            let Some(source) = (is_ignored)(file_type, source).reachable(file_type) else {
+            let Some(source) =
+                super::ResolvedSource::resolve(&filesystem, &base, source.as_ref(), &is_ignored)
+            else {
                 continue;
             };
+            let relative = source.relative.as_path();
+            let source_metadata = &source.metadata;
 
-            let meta = pxar_meta(&source_metadata);
+            if !is_encodable(relative) {
+                tracing::warn!(path = %source.path.display(), "skipping source while creating pxar archive, file name is too long");
+                continue;
+            }
+
+            let meta = pxar_meta(source_metadata);
 
             if source_metadata.is_dir() {
                 let components = path_components(relative);
                 enter_path_components(&mut archive, &components, &meta)?;
 
-                let mut walker = filesystem
-                    .walk_dir(source)?
-                    .with_is_ignored(is_ignored.clone());
+                let mut walker = source.walk(&filesystem)?;
 
                 let mut dir_stack = components
                     .into_iter()
-                    .map(|c| c.to_compact_string())
+                    .map(OsStr::to_os_string)
                     .collect::<Vec<_>>();
 
                 while let Some(entry) = walker.next_entry() {
@@ -169,10 +170,14 @@ pub async fn create_pxar<W: Write + Send + 'static>(
 
                     let path = &entry.path;
 
-                    let rel = match path.strip_prefix(&base) {
-                        Ok(r) => r,
-                        Err(_) => continue,
+                    let Some(rel) = source.entry_relative(path) else {
+                        continue;
                     };
+
+                    if !is_encodable(&rel) {
+                        tracing::warn!(path = %path.display(), "skipping entry while creating pxar archive, file name is too long");
+                        continue;
+                    }
 
                     let metadata = match entry.metadata() {
                         Ok(m) => m,
@@ -182,11 +187,11 @@ pub async fn create_pxar<W: Write + Send + 'static>(
                         }
                     };
 
-                    let entry_components = path_components(rel);
+                    let entry_components = path_components(&rel);
                     let entry_dirs =
                         entry_components.get_slice(..entry_components.len().saturating_sub(1))?;
                     let entry_name = match entry_components.last() {
-                        Some(n) => n.clone(),
+                        Some(n) => *n,
                         None => continue,
                     };
 
@@ -195,20 +200,20 @@ pub async fn create_pxar<W: Write + Send + 'static>(
                     let entry_meta = pxar_meta(&metadata);
 
                     if metadata.is_dir() {
-                        archive.enter_dir(&entry_name, &entry_meta)?;
-                        dir_stack.push(entry_name.to_compact_string());
+                        archive.enter_dir(entry_name, &entry_meta)?;
+                        dir_stack.push(entry_name.to_os_string());
 
                         progress.increment_bytes(metadata.len());
                     } else if metadata.is_file() {
-                        let file = filesystem.open(path)?;
+                        let file = filesystem.open_resolved(path)?;
                         let reader = progress.counting_reader(file);
                         let mut reader =
                             FixedReader::new_with_fixed_bytes(reader, metadata.len() as usize);
 
-                        archive.add_file(&entry_name, &entry_meta, metadata.len(), &mut reader)?;
+                        archive.add_file(entry_name, &entry_meta, metadata.len(), &mut reader)?;
                         progress.increment_files();
                     } else if let Ok(target) = filesystem.read_link_contents(path) {
-                        archive.add_symlink(&entry_name, &target, &entry_meta)?;
+                        archive.add_symlink(entry_name, &target, &entry_meta)?;
 
                         progress.increment_bytes(metadata.len());
                         progress.increment_files();
@@ -223,32 +228,32 @@ pub async fn create_pxar<W: Write + Send + 'static>(
             } else if source_metadata.is_file() {
                 let components = path_components(relative);
                 let name = match components.last() {
-                    Some(n) => n.clone(),
+                    Some(n) => *n,
                     None => continue,
                 };
                 let enclosing = components.get_slice(..components.len().saturating_sub(1))?;
 
                 enter_path_components(&mut archive, enclosing, &meta)?;
 
-                let file = filesystem.open(&source)?;
+                let file = filesystem.open_resolved(&source.path)?;
                 let reader = progress.counting_reader(file);
                 let mut reader =
                     FixedReader::new_with_fixed_bytes(reader, source_metadata.len() as usize);
 
-                archive.add_file(&name, &meta, source_metadata.len(), &mut reader)?;
+                archive.add_file(name, &meta, source_metadata.len(), &mut reader)?;
                 progress.increment_files();
 
                 exit_path_components(&mut archive, enclosing.len())?;
-            } else if let Ok(target) = filesystem.read_link_contents(&source) {
+            } else if let Ok(target) = filesystem.read_link_contents(&source.path) {
                 let components = path_components(relative);
                 let name = match components.last() {
-                    Some(n) => n.clone(),
+                    Some(n) => *n,
                     None => continue,
                 };
                 let enclosing = components.get_slice(..components.len().saturating_sub(1))?;
 
                 enter_path_components(&mut archive, enclosing, &meta)?;
-                archive.add_symlink(&name, &target, &meta)?;
+                archive.add_symlink(name, &target, &meta)?;
                 exit_path_components(&mut archive, enclosing.len())?;
 
                 progress.increment_bytes(source_metadata.len());
@@ -262,10 +267,17 @@ pub async fn create_pxar<W: Write + Send + 'static>(
     .await?
 }
 
-fn path_components(path: &Path) -> Vec<Cow<'_, str>> {
+fn is_encodable(path: &Path) -> bool {
+    path.components().all(|c| match c {
+        std::path::Component::Normal(s) => validate_encodable_filename(&os_str_as_bytes(s)).is_ok(),
+        _ => true,
+    })
+}
+
+fn path_components(path: &Path) -> Vec<&OsStr> {
     path.components()
         .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy()),
+            std::path::Component::Normal(s) => Some(s),
             _ => None,
         })
         .collect()
@@ -273,7 +285,7 @@ fn path_components(path: &Path) -> Vec<Cow<'_, str>> {
 
 fn enter_path_components<W: Write>(
     archive: &mut PxarBuilder<W>,
-    components: &[Cow<'_, str>],
+    components: &[&OsStr],
     meta: &PxarMeta,
 ) -> Result<(), std::io::Error> {
     for component in components {
@@ -294,8 +306,8 @@ fn exit_path_components<W: Write>(
 
 fn sync_dir_stack<W: Write>(
     archive: &mut PxarBuilder<W>,
-    dir_stack: &mut Vec<compact_str::CompactString>,
-    target: &[Cow<'_, str>],
+    dir_stack: &mut Vec<OsString>,
+    target: &[&OsStr],
 ) -> Result<(), std::io::Error> {
     let shared = dir_stack
         .iter()
@@ -315,8 +327,133 @@ fn sync_dir_stack<W: Write>(
                 mtime: 0,
             },
         )?;
-        dir_stack.push(component.to_compact_string());
+        dir_stack.push(component.to_os_string());
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::server::filesystem::cap::CapFilesystem;
+    use pbs_client::{
+        catalog::parse_catalog,
+        pxar::{
+            EntryKind,
+            decoder::{AsyncDecoder, Decoder},
+        },
+    };
+    use std::{collections::BTreeMap, io::Cursor, os::unix::ffi::OsStrExt, path::PathBuf};
+    use tokio::io::AsyncReadExt;
+
+    type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+    fn decode(bytes: &[u8]) -> Result<Tree, anyhow::Error> {
+        let mut decoder = Decoder::from_std(Cursor::new(bytes.to_vec()))?;
+        let mut tree = Tree::new();
+
+        while let Some(entry) = decoder.next() {
+            let entry = entry?;
+            let mut file = None;
+            if matches!(entry.kind(), EntryKind::File { .. })
+                && let Some(mut contents) = decoder.contents()?
+            {
+                contents.read_to_end(file.insert(Vec::new()))?;
+            }
+
+            assert!(tree.insert(entry.path().to_path_buf(), file).is_none());
+        }
+
+        Ok(tree)
+    }
+
+    async fn decode_async(bytes: &[u8]) -> Result<Tree, anyhow::Error> {
+        let mut decoder = AsyncDecoder::from_tokio(Cursor::new(bytes.to_vec()))?;
+        let mut tree = Tree::new();
+
+        while let Some(entry) = decoder.next().await {
+            let entry = entry?;
+            let mut file = None;
+            if matches!(entry.kind(), EntryKind::File { .. })
+                && let Some(contents) = decoder.contents()?
+            {
+                std::pin::pin!(contents)
+                    .read_to_end(file.insert(Vec::new()))
+                    .await?;
+            }
+
+            assert!(tree.insert(entry.path().to_path_buf(), file).is_none());
+        }
+
+        Ok(tree)
+    }
+
+    // create_pxar
+    #[test]
+    fn invalid_utf8_names_are_archived_raw() -> Result<(), anyhow::Error> {
+        let temp = tempfile::tempdir()?;
+        let long_name = [0xff; 255];
+        let long_name = OsStr::from_bytes(&long_name);
+
+        let mut expected = Tree::new();
+        for directory in [
+            PathBuf::from("dir"),
+            Path::new("dir").join(long_name),
+            PathBuf::from("file"),
+            PathBuf::from("pair"),
+        ] {
+            std::fs::create_dir(temp.path().join(&directory))?;
+            expected.insert(directory, None);
+        }
+        for (path, contents) in [
+            (Path::new("dir").join(long_name).join("inner.txt"), "inner"),
+            (Path::new("file").join(long_name), "long"),
+            (
+                Path::new("pair").join(OsStr::from_bytes(b"\xff.txt")),
+                "first",
+            ),
+            (
+                Path::new("pair").join(OsStr::from_bytes(b"\xfe.txt")),
+                "second",
+            ),
+        ] {
+            std::fs::write(temp.path().join(&path), contents)?;
+            expected.insert(path, Some(contents.as_bytes().to_vec()));
+        }
+
+        tokio_test::block_on(async {
+            let filesystem = CapFilesystem::new(temp.path()).await?;
+            let (archive, catalog) = create_pxar(
+                filesystem,
+                Cursor::new(Vec::new()),
+                Path::new(""),
+                vec!["dir", "file", "pair"],
+                ArchiveProgress::default(),
+                IsIgnoredFn::default(),
+                CreatePxarOptions {
+                    catalog_archive_name: "root.pxar.didx".to_string(),
+                },
+            )
+            .await?;
+            let archive = archive.into_inner();
+
+            let mut catalog_paths: Vec<PathBuf> = parse_catalog(&catalog)?
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect();
+            catalog_paths.sort_unstable();
+            assert!(catalog_paths.iter().eq(expected.keys()));
+
+            let mut expected: Tree = expected
+                .into_iter()
+                .map(|(path, contents)| (Path::new("/").join(path), contents))
+                .collect();
+            expected.insert(PathBuf::from("/"), None);
+            assert_eq!(decode(&archive)?, expected);
+            assert_eq!(decode_async(&archive).await?, expected);
+
+            Ok(())
+        })
+    }
 }

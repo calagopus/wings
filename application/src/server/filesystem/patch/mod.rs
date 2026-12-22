@@ -141,16 +141,22 @@ impl<'a> Patch<'a> {
 
         let mut changes = Vec::with_capacity(self.files.len());
         for patch in &self.files {
-            let source = patch.source.as_ref().map(|path| root.join(path));
-            let target = patch.target.as_ref().map(|path| root.join(path));
+            let mut source = patch.source.as_ref().map(|path| root.join(path));
+            let mut target = patch.target.as_ref().map(|path| root.join(path));
 
-            for path in source.iter().chain(&target) {
-                if filesystem.is_primary_server_fs()
-                    && ignored
+            if filesystem.is_primary_server_fs() {
+                for path in source.iter_mut().chain(&mut target) {
+                    if ignored.is_ignored(server, path, FileType::File).await {
+                        return Err(PatchError::NotFound("file not found"));
+                    }
+
+                    *path = server.filesystem.async_canonicalize_parent(&*path).await;
+                    if ignored
                         .is_ignored_resolved(server, path, FileType::File)
                         .await
-                {
-                    return Err(PatchError::NotFound("file not found"));
+                    {
+                        return Err(PatchError::NotFound("file not found"));
+                    }
                 }
             }
 

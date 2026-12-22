@@ -130,9 +130,16 @@ pub async fn handle_extended(
                     return Err(StatusCode::NoSuchFile);
                 }
 
-                let mut file = match sftp_session.server.filesystem.async_open(&path).await {
-                    Ok(file) => file,
-                    Err(_) => return Err(StatusCode::NoSuchFile),
+                let mut file = match tokio::task::spawn_blocking({
+                    let server = sftp_session.server.clone();
+                    let path = path.clone();
+
+                    move || server.filesystem.open_resolved(&path)
+                })
+                .await
+                {
+                    Ok(Ok(file)) => tokio::fs::File::from_std(file),
+                    _ => return Err(StatusCode::NoSuchFile),
                 };
 
                 if request.start_offset != 0 {
@@ -424,6 +431,10 @@ pub async fn handle_extended(
                 return Err(StatusCode::NoSuchFile);
             }
 
+            let may_replace = request.overwrite != 0
+                && sftp_session.has_permission(Permission::FileUpdate)
+                && sftp_session.has_permission(Permission::FileDelete);
+
             let destination_path = sftp_session
                 .server
                 .filesystem
@@ -449,26 +460,37 @@ pub async fn handle_extended(
                 if request.overwrite == 0 {
                     return Err(StatusCode::Failure);
                 }
+                if !may_replace {
+                    return Err(StatusCode::PermissionDenied);
+                }
             }
 
             let check = {
                 let server = sftp_session.server.clone();
                 let user_uuid = sftp_session.user_uuid;
 
-                move |file: &std::fs::File| {
+                move |source: &std::fs::File, destination: &std::fs::File| {
                     #[cfg(target_os = "linux")]
-                    if super::SftpSession::is_ignored_server(
-                        &server,
-                        user_uuid,
-                        &server.filesystem.opened_relative_path(file)?,
-                        FileType::File,
-                    ) {
-                        return Err(anyhow::anyhow!(std::io::Error::from(
-                            std::io::ErrorKind::NotFound
-                        )));
+                    for file in [source, destination] {
+                        if super::SftpSession::is_ignored_server(
+                            &server,
+                            user_uuid,
+                            &server.filesystem.opened_relative_path(file)?,
+                            FileType::File,
+                        ) {
+                            return Err(anyhow::anyhow!(std::io::Error::from(
+                                std::io::ErrorKind::NotFound
+                            )));
+                        }
                     }
                     #[cfg(not(target_os = "linux"))]
-                    let _ = (file, &server, user_uuid);
+                    let _ = (source, &server, user_uuid);
+
+                    if !may_replace && destination.metadata()?.len() > 0 {
+                        return Err(anyhow::anyhow!(std::io::Error::from(
+                            std::io::ErrorKind::PermissionDenied
+                        )));
+                    }
 
                     Ok(())
                 }
@@ -1000,7 +1022,7 @@ pub async fn handle_extended(
                 match sftp_session
                     .server
                     .filesystem
-                    .async_read_to_vec(&new_path, file_size_cap.saturating_add(1) as usize)
+                    .async_read_to_vec_resolved(&new_path, file_size_cap.saturating_add(1) as usize)
                     .await
                 {
                     Ok(after) if after.len() as u64 <= file_size_cap => {
@@ -1044,5 +1066,144 @@ pub async fn handle_extended(
             }))
         }
         _ => Err(StatusCode::OpUnsupported),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::ssh::sftp::{
+        SftpSession,
+        tests::{FILE_PERMISSIONS, server_with_secret, session},
+    };
+
+    async fn extended<T: Serialize>(
+        session: &mut SftpSession,
+        command: &str,
+        request: &T,
+    ) -> Result<Option<StatusCode>, anyhow::Error> {
+        let data = russh_sftp::ser::to_bytes(request)?.to_vec();
+
+        Ok(handle_extended(session, 1, command.to_string(), data)
+            .await
+            .err())
+    }
+
+    async fn copy(
+        session: &mut SftpSession,
+        source: &str,
+        destination: &str,
+    ) -> Result<Option<StatusCode>, anyhow::Error> {
+        extended(session, "copy-file", &(source, destination, 1u8)).await
+    }
+
+    // handle_extended
+    #[test]
+    fn copy_file_needs_update_and_delete_to_replace_a_file() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server, root) = server_with_secret().await?;
+            std::fs::write(root.join("existing.txt"), "previous")?;
+            let base = [
+                Permission::FileSftp,
+                Permission::FileReadContent,
+                Permission::FileCreate,
+            ];
+
+            for extra in [
+                &[][..],
+                &[Permission::FileUpdate],
+                &[Permission::FileDelete],
+            ] {
+                let mut session = session(&server, &[&base[..], extra].concat(), &[]);
+
+                assert_eq!(
+                    copy(&mut session, "/secret/ok.txt", "/existing.txt").await?,
+                    Some(StatusCode::PermissionDenied),
+                    "{extra:?}"
+                );
+                assert_eq!(std::fs::read(root.join("existing.txt"))?, b"previous");
+            }
+
+            let mut creator = session(&server, &base, &[]);
+            assert_eq!(
+                copy(&mut creator, "/secret/ok.txt", "/new.txt").await?,
+                None
+            );
+            assert_eq!(std::fs::read(root.join("new.txt"))?, b"ok");
+
+            let mut editor = session(&server, FILE_PERMISSIONS, &[]);
+            assert_eq!(
+                copy(&mut editor, "/secret/ok.txt", "/existing.txt").await?,
+                None
+            );
+            assert_eq!(std::fs::read(root.join("existing.txt"))?, b"ok");
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn path_commands_refuse_denied_files_in_every_spelling() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server, root) = server_with_secret().await?;
+            std::fs::write(root.join("own.txt"), "own")?;
+            let mut session = session(&server, FILE_PERMISSIONS, &["secret/key.txt"]);
+
+            for path in ["/peek/key.txt", "/secret//key.txt", "/secret/./key.txt"] {
+                for (surface, refused) in [
+                    (
+                        "copy source",
+                        copy(&mut session, path, "/stolen.txt").await?,
+                    ),
+                    (
+                        "copy destination",
+                        copy(&mut session, "/own.txt", path).await?,
+                    ),
+                    (
+                        "check-file",
+                        extended(
+                            &mut session,
+                            "check-file-name",
+                            &(path, "sha256", 0u64, 3u64),
+                        )
+                        .await?,
+                    ),
+                ] {
+                    assert_eq!(refused, Some(StatusCode::NoSuchFile), "{surface}: {path}");
+                }
+                assert!(
+                    extended(&mut session, "hardlink@openssh.com", &(path, "/stolen.txt"))
+                        .await?
+                        .is_some(),
+                    "{path}"
+                );
+                assert!(!root.join("stolen.txt").exists(), "{path}");
+                assert_eq!(std::fs::read(root.join("secret/key.txt"))?, b"key");
+            }
+
+            let allowed = "/peek//ok.txt";
+            assert_eq!(copy(&mut session, allowed, "/copied.txt").await?, None);
+            assert_eq!(
+                extended(
+                    &mut session,
+                    "check-file-name",
+                    &(allowed, "sha256", 0u64, 2u64)
+                )
+                .await?,
+                None
+            );
+            assert_eq!(
+                extended(
+                    &mut session,
+                    "hardlink@openssh.com",
+                    &(allowed, "/linked.txt")
+                )
+                .await?,
+                None
+            );
+            assert_eq!(std::fs::read(root.join("linked.txt"))?, b"ok");
+
+            Ok(())
+        })
     }
 }

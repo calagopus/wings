@@ -43,6 +43,9 @@ use tokio::io::AsyncBufReadExt;
 const BACKUP_UUID_TAG: &str = "backup-uuid";
 /// Ignore rules per `policy set` call, well under the argument length limit.
 const KOPIA_IGNORE_BATCH: usize = 500;
+/// Dot-ignore file name replacing the inherited `.kopiaignore`, always a directory and
+/// therefore never read. An empty list would inherit again.
+const KOPIA_NO_DOT_IGNORE: &str = ".";
 const MAX_TREE_DEPTH: usize = 1024;
 const KOPIA_STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
 /// How long a successful `repository status` or connect is trusted without checking again.
@@ -100,10 +103,15 @@ struct KopiaPolicy {
     files: KopiaFilesPolicy,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct KopiaFilesPolicy {
     #[serde(default)]
     ignore: Vec<String>,
+    #[serde(default)]
+    ignore_dot_files: Vec<String>,
+    #[serde(default)]
+    ignore_cache_dirs: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -174,11 +182,34 @@ impl KopiaBackup {
         .await;
     }
 
-    async fn defined_ignore_rules(
+    // kopia trims rules, and decodes every invalid byte of a rule or name to its own
+    // replacement character
+    fn ignore_rule(path: &Path) -> String {
+        let mut rule = String::from("/");
+
+        for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+            for character in chunk.valid().chars() {
+                if matches!(character, '*' | '?' | '[' | ']' | '\\') {
+                    rule.push('\\');
+                }
+                rule.push(character);
+            }
+            rule.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
+        }
+
+        if let Some(character) = rule.chars().last().filter(|c| c.is_whitespace()) {
+            rule.pop();
+            rule.extend(['[', character, ']']);
+        }
+
+        rule
+    }
+
+    async fn defined_files_policy(
         config_file: &Path,
         remote: &KopiaBackupConfiguration,
         source_path: &Path,
-    ) -> Option<Vec<String>> {
+    ) -> Option<KopiaFilesPolicy> {
         let output = Self::get_tokio_command(config_file, remote)
             .arg("policy")
             .arg("export")
@@ -195,7 +226,7 @@ impl KopiaBackup {
         let policies: std::collections::HashMap<String, KopiaPolicy> =
             serde_json::from_slice(&output.stdout).ok()?;
 
-        Some(policies.into_values().next()?.files.ignore)
+        Some(policies.into_values().next()?.files)
     }
 
     async fn apply_policy(
@@ -629,7 +660,7 @@ impl BackupCreateExt for KopiaBackup {
 
             frontier
                 .iter()
-                .map(|path| format!("/{}", super::glob_literal(path)))
+                .map(|path| Self::ignore_rule(path))
                 .collect()
         } else {
             ignore_raw.lines().map(str::to_string).collect()
@@ -637,12 +668,17 @@ impl BackupCreateExt for KopiaBackup {
 
         ignore_lines.sort_unstable();
         ignore_lines.dedup();
+        let files_policy = KopiaFilesPolicy {
+            ignore: ignore_lines,
+            ignore_dot_files: vec![KOPIA_NO_DOT_IGNORE.to_string()],
+            ignore_cache_dirs: Some(false),
+        };
 
         // every `policy set` replaces the manifest, racing concurrent snapshots on the repository
-        if Self::defined_ignore_rules(&config_file, &remote, &source_path)
+        if Self::defined_files_policy(&config_file, &remote, &source_path)
             .await
             .as_ref()
-            != Some(&ignore_lines)
+            != Some(&files_policy)
         {
             // the policy keeps the previous backup's rules, and clearing does not combine
             // with adding in one call
@@ -651,15 +687,25 @@ impl BackupCreateExt for KopiaBackup {
                 .arg("policy")
                 .arg("set")
                 .arg(&source_path)
-                .arg("--clear-ignore");
+                .arg("--clear-ignore")
+                .arg("--clear-dot-ignore")
+                .arg("--ignore-cache-dirs=false");
             Self::apply_policy(&server.app_state.config, policy, uuid).await?;
 
-            for batch in ignore_lines.chunks(KOPIA_IGNORE_BATCH) {
+            let mut additions = vec![format!("--add-dot-ignore={KOPIA_NO_DOT_IGNORE}")];
+            additions.extend(
+                files_policy
+                    .ignore
+                    .iter()
+                    .map(|line| format!("--add-ignore={line}")),
+            );
+            for batch in additions.chunks(KOPIA_IGNORE_BATCH) {
                 let mut policy = Self::get_tokio_command(&config_file, &remote);
-                policy.arg("policy").arg("set").arg(&source_path);
-                for line in batch {
-                    policy.arg(format!("--add-ignore={line}"));
-                }
+                policy
+                    .arg("policy")
+                    .arg("set")
+                    .arg(&source_path)
+                    .args(batch);
                 Self::apply_policy(&server.app_state.config, policy, uuid).await?;
             }
         }
@@ -2191,5 +2237,34 @@ impl VirtualReadableFilesystem for VirtualKopiaBackup {
 
     async fn close(&self) -> Result<(), anyhow::Error> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    // KopiaBackup::ignore_rule
+    #[test]
+    fn ignore_rules_spell_every_name_literally() {
+        for (path, expected) in [
+            (&b"plain/path.txt"[..], "/plain/path.txt"),
+            (b"we*ird?/[x]\\y", "/we\\*ird\\?/\\[x\\]\\\\y"),
+            (b"!x\n!secret.key", "/!x\n!secret.key"),
+            (b"#name", "/#name"),
+            (b" name ", "/ name[ ]"),
+            (b"name\t", "/name[\t]"),
+            (b"name\\ ", "/name\\\\[ ]"),
+            ("name\u{a0}".as_bytes(), "/name[\u{a0}]"),
+            (b"\xe2\x82-\xff", "/\u{fffd}\u{fffd}-\u{fffd}"),
+        ] {
+            assert_eq!(
+                KopiaBackup::ignore_rule(Path::new(std::ffi::OsStr::from_bytes(path))),
+                expected,
+                "{}",
+                path.escape_ascii()
+            );
+        }
     }
 }
