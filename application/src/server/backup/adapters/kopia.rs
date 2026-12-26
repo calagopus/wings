@@ -34,7 +34,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -60,6 +60,7 @@ const KOPIA_CATALOG_TTL: Duration = Duration::from_secs(60);
 struct KopiaRepositoryState {
     connected: tokio::sync::Mutex<Option<([u8; 32], Instant)>>,
     catalog: tokio::sync::Mutex<Option<KopiaCatalog>>,
+    absolute_url_rejected: AtomicBool,
 }
 
 struct KopiaCatalog {
@@ -417,9 +418,78 @@ impl KopiaBackup {
             Self::connect(config_file, cache_dir, remote).await?;
         }
 
+        if !repository.absolute_url_rejected.load(Ordering::Relaxed)
+            && let Err(err) = Self::use_absolute_url(config_file, remote).await
+        {
+            repository
+                .absolute_url_rejected
+                .store(true, Ordering::Relaxed);
+            tracing::debug!(
+                url = %remote.url,
+                "keeping the configured kopia repository url: {:?}",
+                err
+            );
+        }
+
         *connected = Some((key, Instant::now()));
 
         Ok(())
+    }
+
+    /// Rooting the hostname keeps DNS search domains out of the SRV and TXT lookups every
+    /// kopia process waits on.
+    async fn use_absolute_url(
+        config_file: &Path,
+        remote: &KopiaBackupConfiguration,
+    ) -> Result<(), anyhow::Error> {
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(config_file).await?)?;
+        let Some(url) = config.pointer_mut("/apiServer/url") else {
+            return Ok(());
+        };
+        let Some(absolute_url) = url.as_str().and_then(Self::absolute_url) else {
+            return Ok(());
+        };
+        *url = absolute_url.into();
+
+        let parent = config_file
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("kopia config file has no parent"))?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(&serde_json::to_vec_pretty(&config)?)?;
+        let staged = staged.into_temp_path();
+
+        let output = Self::get_tokio_command(&staged, remote)
+            .arg("repository")
+            .arg("status")
+            .stdout(std::process::Stdio::null())
+            .output()
+            .await?;
+
+        if !output.status.success() {
+            return Err(anyhow::anyhow!(
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+
+        staged.persist(config_file)?;
+
+        Ok(())
+    }
+
+    // `Url` would drop an explicit default port, which kopia requires
+    fn absolute_url(url: &str) -> Option<String> {
+        let (host, port) = url.strip_prefix("https://")?.split_once(':')?;
+        if host.is_empty()
+            || host.ends_with('.')
+            || host.starts_with('[')
+            || crate::net::host_to_ip(host).is_some()
+        {
+            return None;
+        }
+
+        Some(format!("https://{host}.:{port}"))
     }
 
     async fn invalidate_connection(remote: &KopiaBackupConfiguration) {
@@ -2264,6 +2334,37 @@ mod tests {
                 expected,
                 "{}",
                 path.escape_ascii()
+            );
+        }
+    }
+
+    // KopiaBackup::absolute_url
+    #[test]
+    fn absolute_urls_only_add_a_trailing_dot_to_hostnames() {
+        for (url, expected) in [
+            (
+                "https://kopia.example.com:51515",
+                Some("https://kopia.example.com.:51515"),
+            ),
+            ("https://kopia:51515", Some("https://kopia.:51515")),
+            (
+                "https://kopia.example.com:443/",
+                Some("https://kopia.example.com.:443/"),
+            ),
+            ("https://kopia.example.com.:51515", None),
+            ("https://192.0.2.1:51515", None),
+            ("https://[2001:db8::1]:51515", None),
+            ("https://kopia.example.com", None),
+            ("http://kopia.example.com:51515", None),
+            ("unix+https:///path/to.sock", None),
+            ("https://:51515", None),
+            ("kopia.example.com:51515", None),
+        ] {
+            assert_eq!(
+                KopiaBackup::absolute_url(url).as_deref(),
+                expected,
+                "{}",
+                url
             );
         }
     }
