@@ -49,7 +49,7 @@ impl ScheduleResourceMetric {
             Self::Disk => server.filesystem.disk_limit().max(0) as f64,
         };
 
-        (limit > 0.0).then(|| current / limit * 100.0)
+        (limit > 0.0).then_some(current / limit * 100.0)
     }
 }
 

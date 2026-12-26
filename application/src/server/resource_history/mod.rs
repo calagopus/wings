@@ -168,8 +168,8 @@ impl History {
                     start: Self::timestamp(point_start),
                     states,
                     sampled_seconds: Some(row.n.max(0.0).round() as u64),
-                    cpu_average: running.then(|| row.cpu_sum / row.n / 100.0),
-                    cpu_max: running.then(|| row.cpu_max / 100.0),
+                    cpu_average: running.then_some(row.cpu_sum / row.n / 100.0),
+                    cpu_max: running.then_some(row.cpu_max / 100.0),
                     memory_average_bytes: running
                         .then(|| (row.mem_sum / row.n).max(0.0) as u64 * 1024),
                     memory_max_bytes: running.then(|| row.mem_max.max(0.0) as u64 * 1024),

@@ -89,10 +89,20 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Read Rust version
+        id: rust
+        run: |
+          VERSION=$(sed -n 's/^package\.rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ -z "$VERSION" ]; then
+            echo "::error file=Cargo.toml::package.rust-version not found"
+            exit 1
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.version }}
           target: ${{ matrix.target }}
           cache-key: ${{ matrix.target }}
 

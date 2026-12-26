@@ -41,10 +41,9 @@ impl russh::server::Server for Server {
             state: Arc::clone(&self.state),
             server: None,
 
-            user_ip: client.map_or_else(
-                || std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                |s| s.ip(),
-            ),
+            user_ip: client.map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), |s| {
+                s.ip()
+            }),
             user_uuid: None,
             open_channels: 0,
 
