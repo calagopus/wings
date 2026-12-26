@@ -187,6 +187,42 @@ impl WingsBackup {
         None
     }
 
+    /// Pelican Wings stores archives as `<server uuid>/<backup uuid>.tar.gz`.
+    async fn find_pelican_file(
+        config: &crate::config::Config,
+        uuid: uuid::Uuid,
+    ) -> Result<Option<PathBuf>, anyhow::Error> {
+        let backup_directory = config.resolve_as_path(|cfg| &cfg.system.backup_directory);
+        let file_name = format!("{uuid}.{}", ArchiveFormat::TarGz.extension());
+
+        tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(backup_directory) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+
+            for entry in entries {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_none_or(|name| uuid::Uuid::try_parse(name).is_err())
+                {
+                    continue;
+                }
+
+                let path = entry.path().join(&file_name);
+                if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                    return Ok(Some(path));
+                }
+            }
+
+            Ok(None)
+        })
+        .await?
+    }
+
     async fn file_checksum(
         path: &Path,
     ) -> Result<sha2::digest::Output<sha2::Sha256>, anyhow::Error> {
@@ -251,6 +287,13 @@ impl WingsBackup {
 
         if let Some(found) = Self::find_dump_file(config, uuid).await {
             return Ok(found);
+        }
+
+        if let Some(file_name) = Self::find_pelican_file(config, uuid)
+            .await
+            .inspect_err(|err| tracing::error!("failed to search for backup {uuid}: {err}"))?
+        {
+            return Ok((WingsBackupFile::Archive(ArchiveFormat::TarGz), file_name));
         }
 
         Err(anyhow::anyhow!("no backup file found for backup {}", uuid))
@@ -827,5 +870,127 @@ mod tests {
             WingsBackup::dump_stored_compression(CompressionType::None, CompressionType::Xz),
             CompressionType::Xz
         );
+    }
+
+    fn mock_state(backup_directory: &std::path::Path) -> crate::routes::State {
+        let state = crate::routes::AppState::mock();
+        state
+            .config
+            .mutate_in_place_for_testing()
+            .system
+            .backup_directory =
+            crate::config::SystemPath::new(backup_directory.to_string_lossy().into_owned());
+
+        state
+    }
+
+    // WingsBackup::get_first_file_name
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pelican_backups_are_found_and_deleted_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = mock_state(temp.path());
+        let uuid = uuid::Uuid::new_v4();
+
+        let servers: Vec<_> = (0..3)
+            .map(|_| temp.path().join(uuid::Uuid::new_v4().to_string()))
+            .collect();
+        let mut others = vec![temp.path().join(format!("{}.tar.gz", uuid::Uuid::new_v4()))];
+        for server in &servers {
+            std::fs::create_dir(server).unwrap();
+            others.push(server.join(format!("{}.tar.gz", uuid::Uuid::new_v4())));
+        }
+        for other in &others {
+            std::fs::write(other, "other").unwrap();
+        }
+        let path = servers[1].join(format!("{uuid}.tar.gz"));
+        std::fs::write(&path, "backup").unwrap();
+
+        let backup = WingsBackup::find(&state, uuid).await.unwrap().unwrap();
+        let Backup::Wings(wings) = &backup else {
+            panic!("expected a wings backup");
+        };
+        assert_eq!(wings.path, path);
+        assert!(matches!(
+            wings.format,
+            WingsBackupFile::Archive(ArchiveFormat::TarGz)
+        ));
+
+        backup.delete(&state).await.unwrap();
+
+        assert!(!path.exists());
+        for other in &others {
+            assert!(other.exists());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flat_backups_win_over_pelican_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = mock_state(temp.path());
+        let uuid = uuid::Uuid::new_v4();
+
+        let server = temp.path().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&server).unwrap();
+        std::fs::write(server.join(format!("{uuid}.tar.gz")), "pelican").unwrap();
+        let flat = temp.path().join(format!("{uuid}.tar.gz"));
+        std::fs::write(&flat, "flat").unwrap();
+
+        let (_, path) = WingsBackup::get_first_file_name(&state.config, uuid)
+            .await
+            .unwrap();
+
+        assert_eq!(path, flat);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unrelated_entries_are_not_found_as_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let backups = temp.path().join("backups");
+        let state = mock_state(&backups);
+
+        let missing = uuid::Uuid::new_v4();
+        assert!(
+            WingsBackup::get_first_file_name(&state.config, missing)
+                .await
+                .is_err()
+        );
+
+        let server = backups.join(uuid::Uuid::new_v4().to_string());
+        let not_a_server = backups.join("not-a-uuid");
+        std::fs::create_dir_all(&server).unwrap();
+        std::fs::create_dir_all(&not_a_server).unwrap();
+        std::fs::write(
+            server.join(format!("{}.tar.gz", uuid::Uuid::new_v4())),
+            "other",
+        )
+        .unwrap();
+
+        let misplaced = uuid::Uuid::new_v4();
+        std::fs::write(not_a_server.join(format!("{misplaced}.tar.gz")), "backup").unwrap();
+
+        let directory = uuid::Uuid::new_v4();
+        std::fs::create_dir(server.join(format!("{directory}.tar.gz"))).unwrap();
+
+        for uuid in [missing, misplaced, directory] {
+            assert!(
+                WingsBackup::get_first_file_name(&state.config, uuid)
+                    .await
+                    .is_err()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let symlink = uuid::Uuid::new_v4();
+            let target = temp.path().join("target.tar.gz");
+            std::fs::write(&target, "target").unwrap();
+            std::os::unix::fs::symlink(&target, server.join(format!("{symlink}.tar.gz"))).unwrap();
+
+            assert!(
+                WingsBackup::get_first_file_name(&state.config, symlink)
+                    .await
+                    .is_err()
+            );
+        }
     }
 }
