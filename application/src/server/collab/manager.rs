@@ -67,14 +67,22 @@ fn decode_awareness(update: &[u8]) -> Option<Vec<AwarenessEntry>> {
     Some(entries)
 }
 
+const MAX_CLIENT_ID: u64 = (1 << 53) - 1;
+
 fn is_plain_text_update(update: &[u8]) -> bool {
     use yrs::block::{
         BLOCK_GC_REF_NUMBER, BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER,
         BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
     };
 
+    fn read_client(cursor: &mut Cursor) -> Option<u64> {
+        let client: u64 = cursor.read_var().ok()?;
+
+        (client <= MAX_CLIENT_ID).then_some(client)
+    }
+
     fn read_id(cursor: &mut Cursor) -> Option<()> {
-        cursor.read_var::<u64>().ok()?;
+        read_client(cursor)?;
         cursor.read_var::<u32>().ok()?;
 
         Some(())
@@ -85,7 +93,7 @@ fn is_plain_text_update(update: &[u8]) -> bool {
         let mut seen_clients = HashSet::new();
         for _ in 0..clients {
             let blocks: u32 = cursor.read_var().ok()?;
-            let client = cursor.read_var::<u64>().ok()?;
+            let client = read_client(cursor)?;
             if !seen_clients.insert(client) {
                 return None;
             }
@@ -137,7 +145,7 @@ fn is_plain_text_update(update: &[u8]) -> bool {
     fn delete_set(cursor: &mut Cursor) -> Option<()> {
         let clients: u32 = cursor.read_var().ok()?;
         for _ in 0..clients {
-            cursor.read_var::<u64>().ok()?;
+            read_client(cursor)?;
             let ranges: u32 = cursor.read_var().ok()?;
             for _ in 0..ranges {
                 let clock = u64::from(cursor.read_var::<u32>().ok()?);
@@ -2046,6 +2054,51 @@ mod tests {
         }
 
         assert!(!is_plain_text_update(&update));
+    }
+
+    #[test]
+    fn plain_text_update_refuses_sections_that_collapse_into_one_client() {
+        let block = b"\x00\x04\x01\x07content\x01b";
+
+        let mut update = vec![0x02, 0x01, 0x07];
+        update.extend_from_slice(block);
+        update.extend_from_slice(&[0x01, 0x87, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10]);
+        update.extend_from_slice(block);
+        update.push(0x00);
+
+        assert!(!is_plain_text_update(&update));
+    }
+
+    #[test]
+    fn plain_text_update_refuses_client_ids_above_53_bits_in_every_position() {
+        let positions: [(&str, &[u8], &[u8]); 4] = [
+            ("section", b"\x01\x01", b"\x00\x04\x01\x07content\x01b\x00"),
+            ("origin", b"\x01\x01\x07\x00\x84", b"\x00\x01b\x00"),
+            ("right origin", b"\x01\x01\x07\x00\x44", b"\x00\x01b\x00"),
+            (
+                "delete set",
+                b"\x01\x01\x07\x00\x04\x01\x07content\x01b\x01",
+                b"\x01\x00\x01",
+            ),
+        ];
+        let accepted = |client: &[u8]| {
+            positions
+                .iter()
+                .filter(|(_, before, after)| {
+                    is_plain_text_update(&[*before, client, *after].concat())
+                })
+                .map(|(position, _, _)| *position)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            accepted(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f]),
+            ["section", "origin", "right origin", "delete set"]
+        );
+        assert_eq!(
+            accepted(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10]),
+            Vec::<&str>::new()
+        );
     }
 
     // CollabManager::resolve

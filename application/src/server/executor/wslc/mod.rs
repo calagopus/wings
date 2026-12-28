@@ -1152,19 +1152,22 @@ impl super::ServerExecutor for WslcExecutor {
         let tmp_dir = self.app_config.tmp_data_path(server.uuid);
         async {
             tokio::fs::create_dir_all(&tmp_dir).await?;
-            tokio::fs::write(
-                tmp_dir.join("install.sh"),
-                script.script.replace("\r\n", "\n"),
+            super::super::installation::ServerInstaller::create_install_file(
+                &tmp_dir.join("install.sh"),
+                &script.script.replace("\r\n", "\n"),
+                None,
             )
             .await?;
-            tokio::fs::write(
-                tmp_dir.join(super::super::installation::INSTALL_STATUS_FILE_NAME),
+            super::super::installation::ServerInstaller::create_install_file(
+                &tmp_dir.join(super::super::installation::INSTALL_STATUS_FILE_NAME),
                 "",
+                None,
             )
             .await?;
-            tokio::fs::write(
-                tmp_dir.join(super::super::installation::INSTALL_PROGRESS_FILE_NAME),
+            super::super::installation::ServerInstaller::create_install_file(
+                &tmp_dir.join(super::super::installation::INSTALL_PROGRESS_FILE_NAME),
                 "",
+                None,
             )
             .await
         }

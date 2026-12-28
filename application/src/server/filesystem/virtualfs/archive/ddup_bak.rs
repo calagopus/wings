@@ -208,7 +208,7 @@ impl VirtualDdupBakArchive {
     ) -> Result<Self, anyhow::Error> {
         let file = server
             .filesystem
-            .async_open(archive_path)
+            .async_open_regular(archive_path)
             .await?
             .into_std()
             .await;

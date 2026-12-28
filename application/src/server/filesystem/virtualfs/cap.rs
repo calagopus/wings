@@ -1731,7 +1731,7 @@ impl super::VirtualWritableFilesystem for VirtualCapFilesystem {
 
         let this = self.clone();
         let (path, file) = tokio::task::spawn_blocking(move || -> Result<_, anyhow::Error> {
-            let file = this.inner.open_with(&path, options)?;
+            let file = this.inner.open_regular_with(&path, options)?;
             this.check_opened(&path, &file)?;
             if this.is_primary_server_fs {
                 this.server.filesystem.chown_file(&file)?;

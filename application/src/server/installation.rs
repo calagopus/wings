@@ -95,6 +95,32 @@ impl ServerInstaller {
         Some(file)
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    pub async fn create_install_file(
+        path: &std::path::Path,
+        content: &str,
+        mode: Option<u32>,
+    ) -> Result<(), std::io::Error> {
+        match tokio::fs::remove_file(path).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+
+        let mut file = tokio::fs::File::create_new(path).await?;
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await?;
+
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .await?;
+        }
+
+        Ok(())
+    }
+
     async fn read_install_status(path: &std::path::Path) -> Option<compact_str::CompactString> {
         let file = Self::open_install_file(path).await?;
 
@@ -301,6 +327,8 @@ impl ServerInstaller {
     }
 
     pub async fn unset_installing(&self, successful: bool) -> Result<(), anyhow::Error> {
+        let teardown = self.server.install_teardown_lock.try_lock();
+
         self.server.set_installing(false).await;
         self.server.installer.write().await.take();
 
@@ -312,9 +340,13 @@ impl ServerInstaller {
             );
         }
 
-        tokio::fs::remove_dir_all(self.server.app_state.config.tmp_data_path(self.server.uuid))
-            .await
-            .ok();
+        if teardown.is_ok() {
+            tokio::fs::remove_dir_all(self.server.app_state.config.tmp_data_path(self.server.uuid))
+                .await
+                .ok();
+        }
+        drop(teardown);
+
         if let Err(err) = self
             .server
             .app_state
@@ -451,6 +483,8 @@ impl ServerInstaller {
 
             async move {
                 let run = async || {
+                    drop(installer.server.install_teardown_lock.lock().await);
+
                     let (handle, status_rx) = match installer
                         .server
                         .app_state
@@ -757,6 +791,127 @@ impl Drop for ServerInstaller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    struct StalledTeardown {
+        staging: std::path::PathBuf,
+        stall: tokio::sync::OwnedMutexGuard<Option<Arc<dyn super::super::executor::ProcessHandle>>>,
+        ending: tokio::task::JoinHandle<Result<(), anyhow::Error>>,
+        _tmp: tempfile::TempDir,
+    }
+
+    async fn end_with_stalled_teardown(server: &super::super::Server) -> StalledTeardown {
+        let tmp = tempfile::tempdir().unwrap();
+        server
+            .app_state
+            .config
+            .mutate_in_place_for_testing()
+            .system
+            .tmp_directory =
+            crate::config::SystemPath::new(tmp.path().to_string_lossy().into_owned());
+
+        let staging = server.app_state.config.tmp_data_path(server.uuid);
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+
+        let installer = installer(server, "exit 0").await;
+        let stall = Arc::clone(&installer.process_handle).lock_owned().await;
+
+        server.set_installing(true).await;
+        let ending = tokio::spawn(async move { installer.unset_installing(true).await });
+
+        assert!(
+            holds_within(Duration::from_secs(5), async || server
+                .locked_state()
+                .is_none())
+            .await,
+            "server stayed locked while the teardown was stalled"
+        );
+        assert!(staging.exists());
+
+        StalledTeardown {
+            staging,
+            stall,
+            ending,
+            _tmp: tmp,
+        }
+    }
+
+    async fn installer(server: &super::super::Server, script: &str) -> Arc<ServerInstaller> {
+        let script = InstallationScript {
+            container_image: "image".into(),
+            entrypoint: "sh".into(),
+            script: script.into(),
+            environment: HashMap::new(),
+        };
+
+        Arc::new(ServerInstaller::new(server, false, false, Some(script)).await)
+    }
+
+    async fn holds_within(limit: Duration, condition: impl AsyncFn() -> bool) -> bool {
+        tokio::time::timeout(limit, async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    // ServerInstaller::unset_installing
+
+    #[test]
+    fn a_new_installation_stages_only_after_the_previous_teardown() {
+        super::super::Server::with_mock(|server| async move {
+            let previous = end_with_stalled_teardown(&server).await;
+
+            let mut next = installer(&server, "exit 0").await;
+            next.start(true).await.unwrap();
+            let next_staged = async || next.failure_reason.lock().await.is_some();
+
+            assert!(!holds_within(Duration::from_millis(200), next_staged).await);
+            assert_eq!(server.locked_state(), Some("installing"));
+            assert!(previous.staging.exists());
+
+            drop(previous.stall);
+
+            assert!(holds_within(Duration::from_secs(5), next_staged).await);
+            assert!(!previous.staging.exists());
+
+            previous.ending.abort();
+        });
+    }
+
+    #[test]
+    fn a_scriptless_installation_ends_without_touching_a_running_teardown() {
+        super::super::Server::with_mock(|server| async move {
+            let previous = end_with_stalled_teardown(&server).await;
+
+            let mut next = installer(&server, "").await;
+            let mut starting = tokio::spawn(async move { next.start(true).await });
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut starting)
+                    .await
+                    .is_err(),
+                "the installation was refused"
+            );
+            assert!(
+                holds_within(Duration::from_secs(5), async || server
+                    .locked_state()
+                    .is_none())
+                .await
+            );
+            assert!(
+                !holds_within(Duration::from_millis(200), async || !previous
+                    .staging
+                    .exists())
+                .await
+            );
+
+            starting.abort();
+            previous.ending.abort();
+        });
+    }
 
     fn progress(content: &str) -> Option<(u64, u64, Option<String>)> {
         tokio_test::block_on(async {
@@ -874,6 +1029,83 @@ mod tests {
                     .await
                     .is_none()
             );
+        });
+    }
+
+    // ServerInstaller::create_install_file
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_a_symlink_without_touching_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        tokio_test::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            tokio::fs::write(&target, "secret").await.unwrap();
+            tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                .await
+                .unwrap();
+
+            let path = dir.path().join("install.sh");
+            tokio::fs::symlink(&target, &path).await.unwrap();
+
+            ServerInstaller::create_install_file(&path, "echo hi", Some(0o666))
+                .await
+                .unwrap();
+
+            let metadata = tokio::fs::symlink_metadata(&path).await.unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.permissions().mode() & 0o7777, 0o666);
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "echo hi");
+
+            let metadata = tokio::fs::symlink_metadata(&target).await.unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+            assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), "secret");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_a_dangling_symlink_without_creating_its_target() {
+        tokio_test::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            let path = dir.path().join("install.sh");
+            tokio::fs::symlink(&target, &path).await.unwrap();
+
+            ServerInstaller::create_install_file(&path, "echo hi", None)
+                .await
+                .unwrap();
+
+            assert!(tokio::fs::symlink_metadata(&path).await.unwrap().is_file());
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "echo hi");
+            assert!(tokio::fs::symlink_metadata(&target).await.is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_the_content_and_mode_of_a_leftover_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        tokio_test::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("install.sh");
+            tokio::fs::write(&path, "echo a much longer leftover script")
+                .await
+                .unwrap();
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .unwrap();
+
+            ServerInstaller::create_install_file(&path, "echo hi", Some(0o755))
+                .await
+                .unwrap();
+
+            let metadata = tokio::fs::symlink_metadata(&path).await.unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o7777, 0o755);
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "echo hi");
         });
     }
 }

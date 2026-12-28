@@ -129,10 +129,17 @@ mod get {
 
                 let mut file = match server
                     .filesystem
-                    .async_open(jar.unwrap_or_else(|| PathBuf::from("server.jar")))
+                    .async_open_regular(jar.unwrap_or_else(|| PathBuf::from("server.jar")))
                     .await
                 {
                     Ok(file) => file,
+                    // no errno: not a regular file, rather than EINVAL for the path itself
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::InvalidInput
+                            && err.raw_os_error().is_none() =>
+                    {
+                        return Err(err.into());
+                    }
                     Err(_) => {
                         return ApiResponse::error("version not found")
                             .with_status(StatusCode::NOT_FOUND)

@@ -1045,6 +1045,7 @@ impl CapFilesystem {
         Ok(content)
     }
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub async fn async_open(
         &self,
         path: impl AsRef<Path>,
@@ -1063,6 +1064,16 @@ impl CapFilesystem {
     pub fn open_regular(&self, path: impl AsRef<Path>) -> Result<std::fs::File, std::io::Error> {
         let mut options = OpenOptions::new();
         options.read(true);
+
+        self.open_regular_with(path, options)
+    }
+
+    /// [`Self::open_regular`] with the caller's `options`, whose custom flags are replaced.
+    pub fn open_regular_with(
+        &self,
+        path: impl AsRef<Path>,
+        #[cfg_attr(not(unix), allow(unused_mut))] mut options: OpenOptions,
+    ) -> Result<std::fs::File, std::io::Error> {
         #[cfg(unix)]
         {
             use cap_std::fs::OpenOptionsExt;
@@ -1071,6 +1082,12 @@ impl CapFilesystem {
         }
 
         let file = self.open_with(path, options)?;
+        Self::ensure_regular(&file)?;
+
+        Ok(file)
+    }
+
+    fn ensure_regular(file: &std::fs::File) -> Result<(), std::io::Error> {
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1078,7 +1095,7 @@ impl CapFilesystem {
             ));
         }
 
-        Ok(file)
+        Ok(())
     }
 
     pub async fn async_open_regular(
@@ -1123,15 +1140,23 @@ impl CapFilesystem {
         }
     }
 
-    /// Like [`Self::open`], but fails when a symlink lies on the way, for paths that
-    /// were resolved before they were judged.
+    /// Like [`Self::open_regular`], but fails when a symlink lies on the way, for paths
+    /// that were resolved before they were judged.
     pub fn open_resolved(&self, path: impl AsRef<Path>) -> Result<std::fs::File, std::io::Error> {
         let path = self.relative_path(path.as_ref());
-        if let Some(file) = self.open_exact(&path)? {
+
+        #[cfg(target_os = "linux")]
+        if let Some(file) = Self::open_without_symlinks(
+            &*self.get_inner()?,
+            &path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+        )? {
+            Self::ensure_regular(&file)?;
+
             return Ok(file);
         }
 
-        let file = self.open(&path)?;
+        let file = self.open_regular(&path)?;
         self.ensure_resolved(&file, &path)?;
 
         Ok(file)
@@ -1222,29 +1247,27 @@ impl CapFilesystem {
         path: impl AsRef<Path>,
         permissions: Option<PortablePermissions>,
     ) -> Result<tokio::fs::File, std::io::Error> {
-        let path = self.relative_path(path.as_ref());
+        let path = path.as_ref().to_path_buf();
 
-        let inner = self.get_inner()?;
-        let file = tokio::task::spawn_blocking(move || {
-            let file = inner.create(path)?;
-            if let Some(permissions) = permissions {
-                file.apply_permissions(permissions)?;
-            }
+        let file = self
+            .blocking(move |filesystem| {
+                let file = filesystem.create(path)?;
+                if let Some(permissions) = permissions {
+                    file.apply_permissions(permissions)?;
+                }
 
-            Ok::<_, std::io::Error>(file)
-        })
-        .await??;
+                Ok(file)
+            })
+            .await?;
 
-        Ok(tokio::fs::File::from_std(file.into_std()))
+        Ok(tokio::fs::File::from_std(file))
     }
 
     pub fn create(&self, path: impl AsRef<Path>) -> Result<std::fs::File, std::io::Error> {
-        let path = self.relative_path(path.as_ref());
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
 
-        let inner = self.get_inner()?;
-        let file = inner.create(path)?;
-
-        Ok(file.into_std())
+        self.open_regular_with(path, options)
     }
 
     pub async fn async_quota_copy(
@@ -4240,6 +4263,78 @@ mod tests {
         std::io::Read::read_to_string(&mut filesystem.open_regular("file").unwrap(), &mut contents)
             .unwrap();
         assert_eq!(contents, "x");
+    }
+
+    // CapFilesystem::open_resolved
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_resolved_refuses_fifos_and_directories_without_blocking() {
+        let (dir, filesystem) = temp_filesystem();
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("dir")).unwrap();
+        make_fifo(dir.path().join("fifo"));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = filesystem.clone();
+        std::thread::spawn(move || {
+            let results = ["fifo", "dir"].map(|path| worker.open_resolved(path).map(|_| ()));
+            sender.send(results).unwrap();
+        });
+        let results = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open_resolved blocked");
+        for result in results {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let mut contents = String::new();
+        std::io::Read::read_to_string(
+            &mut filesystem.open_resolved("file").unwrap(),
+            &mut contents,
+        )
+        .unwrap();
+        assert_eq!(contents, "x");
+    }
+
+    // CapFilesystem::create
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_refuses_fifos_without_blocking() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let (dir, filesystem) = temp_filesystem();
+        let fifo = dir.path().join("fifo");
+        std::fs::write(dir.path().join("file"), "content").unwrap();
+        make_fifo(&fifo);
+
+        let create_fifo = || {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let worker = filesystem.clone();
+            std::thread::spawn(move || sender.send(worker.create("fifo").map(|_| ())).unwrap());
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("create blocked")
+                .unwrap_err()
+        };
+
+        assert_eq!(
+            create_fifo().raw_os_error(),
+            Some(rustix::io::Errno::NXIO.raw_os_error())
+        );
+
+        let _reader = rustix::fs::open(
+            &fifo,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(create_fifo().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
+
+        filesystem.create("file").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"");
     }
 
     // CapFilesystem::async_open_regular

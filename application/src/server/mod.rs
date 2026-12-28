@@ -103,6 +103,7 @@ pub struct InnerServer {
     last_crash: Mutex<Option<std::time::Instant>>,
     crash_handled: AtomicBool,
     pub bandwidth_lock: Mutex<()>,
+    pub install_teardown_lock: Mutex<()>,
 
     pub user_permissions: permissions::UserPermissionsMap,
     pub filesystem: filesystem::Filesystem,
@@ -312,6 +313,7 @@ impl Server {
             last_crash: Mutex::new(None),
             crash_handled: AtomicBool::new(false),
             bandwidth_lock: Mutex::new(()),
+            install_teardown_lock: Mutex::new(()),
 
             user_permissions: permissions::UserPermissionsMap::default(),
             filesystem,

@@ -328,6 +328,7 @@ impl Download {
                         let lock = super::uploads::PART_LOCKS
                             .lock((server.uuid, part.clone()))
                             .await;
+                        let file = filesystem.async_create_file(&part).await?;
                         let mut staged = StagedPart {
                             server: server.clone(),
                             filesystem: Arc::clone(&filesystem),
@@ -337,7 +338,7 @@ impl Download {
 
                         let mut writer = tokio::io::BufWriter::with_capacity(
                             crate::FILE_STREAM_BUFFER_SIZE,
-                            filesystem.async_create_file(&part).await?,
+                            file,
                         );
 
                         let mut written = 0;

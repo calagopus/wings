@@ -56,7 +56,7 @@ fn open_and_check(
             .filesystem
             .metadata(path)
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-    let file = server.filesystem.open_with(path, options)?;
+    let file = server.filesystem.open_regular_with(path, options)?;
     if let Some(check) = check
         && let Err(err) = check(&file)
     {
@@ -743,6 +743,47 @@ mod tests {
             );
             assert!(result.is_err());
             assert!(root.join("empty.txt").exists());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_checked_refuses_fifo_without_blocking_or_checking() {
+        use std::os::unix::fs::FileTypeExt;
+
+        crate::server::Server::with_mock(|server| async move {
+            let fifo = server.filesystem.base_path.join("fifo");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o644),
+                0,
+            )
+            .unwrap();
+
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let worker = server.clone();
+            std::thread::spawn(move || {
+                let mut checked = false;
+                let result = ServerFile::new_checked(
+                    worker,
+                    Path::new("fifo"),
+                    None,
+                    None,
+                    Some(|_: &std::fs::File| {
+                        checked = true;
+                        Ok(())
+                    }),
+                );
+                sender.send((result.is_err(), checked)).unwrap();
+            });
+            let (refused, checked) = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("new_checked blocked");
+            assert!(refused);
+            assert!(!checked);
+            assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
         });
     }
 

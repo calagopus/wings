@@ -233,6 +233,8 @@ impl<W: Write> CatalogWriter<W> {
 
 const MAX_CATALOG_DEPTH: usize = 1024;
 const MAX_CATALOG_ENTRIES: usize = 10_000_000;
+const MAX_CATALOG_PATH_BYTES_BASE: usize = 256 * 1024 * 1024;
+const MAX_CATALOG_PATH_BYTES_PER_ENTRY: usize = 256;
 
 fn decode_error(msg: &'static str) -> PbsError {
     PbsError::Decode(msg.into())
@@ -374,6 +376,7 @@ fn push_walk(
     out: &mut Vec<ArchiveEntry>,
     depth: usize,
     visited: &mut std::collections::HashSet<usize>,
+    path_bytes: &mut usize,
 ) -> Result<(), PbsError> {
     if depth >= MAX_CATALOG_DEPTH {
         return Err(decode_error("catalog: directory nesting too deep"));
@@ -387,6 +390,14 @@ fn push_walk(
             return Err(decode_error("catalog: emitted entry count exceeds limit"));
         }
         let path = base.join(os_str_from_bytes(&entry.name));
+        if !matches!(entry.kind, RawKind::Other) {
+            *path_bytes += path.as_os_str().len();
+            if *path_bytes
+                > MAX_CATALOG_PATH_BYTES_BASE + MAX_CATALOG_PATH_BYTES_PER_ENTRY * (out.len() + 1)
+            {
+                return Err(decode_error("catalog: emitted path bytes exceed limit"));
+            }
+        }
         match entry.kind {
             RawKind::Directory { child } => {
                 out.push(ArchiveEntry {
@@ -397,7 +408,7 @@ fn push_walk(
                     mtime: 0,
                     symlink: None,
                 });
-                push_walk(data, child, &path, out, depth + 1, visited)?;
+                push_walk(data, child, &path, out, depth + 1, visited, path_bytes)?;
             }
             RawKind::File { size, mtime } => out.push(ArchiveEntry {
                 path,
@@ -452,12 +463,19 @@ pub fn parse_catalog(data: &[u8]) -> Result<Vec<ArchiveEntry>, PbsError> {
     let mut out = Vec::new();
     let mut visited = std::collections::HashSet::new();
     visited.insert(root_offset);
+    let mut path_bytes = 0;
     for entry in read_table(data, root_offset)? {
         let path = PathBuf::from(os_str_from_bytes(&entry.name));
         match entry.kind {
-            RawKind::Directory { child } => {
-                push_walk(data, child, Path::new(""), &mut out, 0, &mut visited)?
-            }
+            RawKind::Directory { child } => push_walk(
+                data,
+                child,
+                Path::new(""),
+                &mut out,
+                0,
+                &mut visited,
+                &mut path_bytes,
+            )?,
             RawKind::File { size, mtime } => {
                 if out.len() >= MAX_CATALOG_ENTRIES {
                     return Err(decode_error("catalog: emitted entry count exceeds limit"));
@@ -476,4 +494,147 @@ pub fn parse_catalog(data: &[u8]) -> Result<Vec<ArchiveEntry>, PbsError> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog(build: impl FnOnce(&mut CatalogWriter<Vec<u8>>)) -> Vec<u8> {
+        let mut writer = CatalogWriter::new(Vec::new()).expect("catalog should start");
+        build(&mut writer);
+        writer.finish().expect("catalog should finish")
+    }
+
+    fn walk(
+        data: &[u8],
+        base: &str,
+        mut path_bytes: usize,
+    ) -> Result<(Vec<ArchiveEntry>, usize), PbsError> {
+        let root = data.last_chunk().expect("catalog should have a trailer");
+        let mut out = Vec::new();
+        push_walk(
+            data,
+            u64::from_le_bytes(*root) as usize,
+            Path::new(base),
+            &mut out,
+            0,
+            &mut std::collections::HashSet::new(),
+            &mut path_bytes,
+        )?;
+
+        Ok((out, path_bytes))
+    }
+
+    fn exceeds_limit(result: Result<(Vec<ArchiveEntry>, usize), PbsError>) -> bool {
+        matches!(
+            result,
+            Err(PbsError::Decode(message)) if message == "catalog: emitted path bytes exceed limit"
+        )
+    }
+
+    // push_walk
+
+    #[test]
+    fn spent_base_accepts_short_paths_and_refuses_long_ones() {
+        let data = catalog(|writer| {
+            for i in 0..100 {
+                writer
+                    .add_file(format!("file-{i}").as_bytes(), 1, 0)
+                    .expect("file should be added");
+            }
+        });
+
+        let (entries, _) = walk(&data, "", MAX_CATALOG_PATH_BYTES_BASE)
+            .expect("short paths should fit the per-entry allowance");
+        assert_eq!(entries.len(), 100);
+
+        let base = "d".repeat(MAX_CATALOG_PATH_BYTES_PER_ENTRY * 4);
+        assert!(exceeds_limit(walk(
+            &data,
+            &base,
+            MAX_CATALOG_PATH_BYTES_BASE
+        )));
+    }
+
+    #[test]
+    fn sibling_subdirectories_share_the_budget() {
+        let name = "f".repeat(MAX_CATALOG_PATH_BYTES_PER_ENTRY * 4);
+        let walk_directories = |count: usize| {
+            let data = catalog(|writer| {
+                for i in 0..count {
+                    writer.start_directory(format!("dir-{i}").as_bytes());
+                    writer
+                        .add_file(name.as_bytes(), 1, 0)
+                        .expect("file should be added");
+                    writer.end_directory().expect("directory should end");
+                }
+            });
+
+            walk(&data, "", MAX_CATALOG_PATH_BYTES_BASE - name.len())
+        };
+
+        assert!(walk_directories(1).is_ok());
+        assert!(exceeds_limit(walk_directories(10)));
+    }
+
+    #[test]
+    fn skipped_entries_are_not_charged() {
+        let data = catalog(|writer| {
+            for i in 0..100 {
+                writer
+                    .add_socket(format!("socket-{i}").as_bytes())
+                    .expect("socket should be added");
+                writer
+                    .add_fifo(format!("fifo-{i}").as_bytes())
+                    .expect("fifo should be added");
+            }
+        });
+        let base = "d".repeat(MAX_CATALOG_PATH_BYTES_PER_ENTRY * 4);
+
+        let (entries, path_bytes) = walk(&data, &base, MAX_CATALOG_PATH_BYTES_BASE)
+            .expect("skipped entries should be free");
+        assert!(entries.is_empty());
+        assert_eq!(path_bytes, MAX_CATALOG_PATH_BYTES_BASE);
+    }
+
+    // parse_catalog
+
+    #[test]
+    fn nested_catalog_parses_to_relative_paths() {
+        let data = catalog(|writer| {
+            writer.start_directory(b"root.pxar.didx");
+            writer
+                .add_file(b"server.properties", 10, 1)
+                .expect("file should be added");
+            writer.start_directory(b"world");
+            writer
+                .add_file(b"level.dat", 20, 2)
+                .expect("file should be added");
+            writer.start_directory(b"region");
+            writer
+                .add_file(b"r.0.0.mca", 30, 3)
+                .expect("file should be added");
+            writer.end_directory().expect("region should end");
+            writer.end_directory().expect("world should end");
+            writer.end_directory().expect("root should end");
+        });
+
+        let mut entries: Vec<_> = parse_catalog(&data)
+            .expect("catalog should parse")
+            .into_iter()
+            .map(|entry| (entry.path.to_string_lossy().into_owned(), entry.kind))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let expected = [
+            ("server.properties", ArchiveEntryKind::File),
+            ("world", ArchiveEntryKind::Directory),
+            ("world/level.dat", ArchiveEntryKind::File),
+            ("world/region", ArchiveEntryKind::Directory),
+            ("world/region/r.0.0.mca", ArchiveEntryKind::File),
+        ]
+        .map(|(path, kind)| (path.to_string(), kind));
+        assert_eq!(entries, expected);
+    }
 }
