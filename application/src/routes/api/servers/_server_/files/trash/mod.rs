@@ -92,11 +92,14 @@ mod post {
     use crate::{
         response::{ApiResponse, ApiResponseResult},
         routes::{ApiError, api::servers::_server_::GetServer},
-        server::filesystem::trash::{TrashEntry, TrashSource},
+        server::filesystem::{
+            trash::{TrashEntry, TrashSource},
+            wildcard::expand_removable,
+        },
     };
     use axum::http::StatusCode;
     use serde::{Deserialize, Serialize};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use utoipa::ToSchema;
 
     #[derive(ToSchema, Deserialize)]
@@ -105,6 +108,8 @@ mod post {
         root: compact_str::CompactString,
 
         files: Vec<compact_str::CompactString>,
+        #[serde(default)]
+        wildcards: bool,
 
         #[serde(default)]
         ignored: Vec<compact_str::CompactString>,
@@ -139,21 +144,27 @@ mod post {
 
         let ignored = crate::routes::token::ignored(&server, &data.ignored, "file not found")?;
 
-        super::super::reject_any_protected(
-            &server,
-            &data
-                .files
-                .iter()
-                .map(|file| Path::new(&data.root).join(file))
-                .collect::<Vec<_>>(),
-        )
-        .await?;
+        let files = if data.wildcards {
+            expand_removable(&server, Path::new(&data.root), &data.files, &ignored).await?
+        } else {
+            super::super::reject_any_protected(
+                &server,
+                &data
+                    .files
+                    .iter()
+                    .map(|file| Path::new(&data.root).join(file))
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
+
+            data.files.iter().map(PathBuf::from).collect()
+        };
 
         let mut entries = Vec::new();
         let mut skipped = Vec::new();
         let mut failed_count = 0;
         let mut kept_ignored = false;
-        for file in data.files {
+        for file in files {
             let path = Path::new(&data.root).join(&file);
 
             let (source, filesystem) = server
@@ -165,7 +176,10 @@ mod post {
             }
 
             if !filesystem.is_primary_server_fs() {
-                skipped.push(file);
+                match file.to_str() {
+                    Some(file) => skipped.push(file.into()),
+                    None => failed_count += 1,
+                }
                 continue;
             }
 
@@ -186,7 +200,7 @@ mod post {
                 .contains_ignored(&server, metadata.file_type, &source, &[&source])
                 .await
             {
-                kept_ignored = true;
+                kept_ignored = !data.wildcards;
                 continue;
             }
 

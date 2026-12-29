@@ -43,6 +43,7 @@ pub mod trash;
 pub mod uploads;
 pub mod usage;
 pub mod virtualfs;
+pub mod wildcard;
 
 /// A subuser deny-list carried on a single panel request.
 ///
@@ -555,6 +556,21 @@ impl Filesystem {
         }
 
         gateways.iter().any(|gateway| gateway.starts_with(&*path))
+    }
+
+    /// Whether a mount covers `path`, looked up from `root`. A mount `root` itself is in
+    /// does not count, only ones further down.
+    fn is_at_or_below_mount(&self, root: &Path, path: &Path) -> bool {
+        let gateways = self.mount_gateways.load();
+        if gateways.is_empty() {
+            return false;
+        }
+
+        let path = root.join(path);
+
+        gateways
+            .iter()
+            .any(|gateway| !root.starts_with(gateway) && path.starts_with(gateway))
     }
 
     fn is_backups_virtual(&self, path: &Path) -> bool {

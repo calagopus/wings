@@ -1,4 +1,4 @@
-use crate::routes::ApiError;
+use crate::{routes::ApiError, server::filesystem::wildcard::WildcardError};
 use axum::response::IntoResponse;
 use headers_accept::Accept;
 use mediatype::{MediaType, names};
@@ -218,6 +218,17 @@ where
         };
 
         ApiResponse::error(&message).with_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+impl From<WildcardError> for ApiResponse {
+    fn from(err: WildcardError) -> Self {
+        match err {
+            WildcardError::Failed(message) => {
+                ApiResponse::error(&message).with_status(axum::http::StatusCode::EXPECTATION_FAILED)
+            }
+            WildcardError::Internal(err) => err.into(),
+        }
     }
 }
 

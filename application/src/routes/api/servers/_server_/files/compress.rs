@@ -9,6 +9,7 @@ mod post {
             archive::{ArchiveFormat, generated_archive_name},
             cap::FileType,
             virtualfs::IsIgnoredFn,
+            wildcard::expand_archivable,
         },
     };
     use axum::http::StatusCode;
@@ -32,6 +33,8 @@ mod post {
         #[serde(default)]
         root: compact_str::CompactString,
         files: Vec<compact_str::CompactString>,
+        #[serde(default)]
+        wildcards: bool,
 
         #[serde(default = "foreground")]
         foreground: bool,
@@ -109,6 +112,18 @@ mod post {
             .is_primary_server_fs()
             .then(|| destination_path.clone());
 
+        let sources = if data.wildcards {
+            expand_archivable(
+                &filesystem,
+                &root,
+                &data.files,
+                excluded_destination.as_deref(),
+            )
+            .await?
+        } else {
+            data.files.iter().map(PathBuf::from).collect()
+        };
+
         let request_ignored = ignored.filter(&server);
 
         let progress = Arc::new(AtomicU64::new(0));
@@ -151,7 +166,7 @@ mod post {
 
                         let total_size = crate::server::filesystem::virtualfs::total_size(
                             filesystem.clone(),
-                            data.files.iter().map(|file| root.join(file)).collect(),
+                            sources.iter().map(|source| root.join(source)).collect(),
                         )
                         .await?;
 
@@ -162,7 +177,7 @@ mod post {
                             server.filesystem.clone(),
                             writer,
                             &root,
-                            data.files,
+                            sources,
                             crate::server::filesystem::archive::create::ArchiveProgress::new(
                                 progress,
                                 files_processed,

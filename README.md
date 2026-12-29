@@ -322,6 +322,7 @@ ignore_panel_wings_upgrades: false
 - add (real) folder size support on `GET /api/servers/{server}/files/list-directory`
 - add multithreading support to `POST /api/servers/{server}/files/decompress`
 - add zip and 7z support to `POST /api/servers/{server}/files/compress`
+- add opt-in `wildcards` support to `POST /api/servers/{server}/files/delete`, `/files/trash` and `/files/compress`
 - add support for `ignored_files` in the file upload jwt
 - allow transferring backups in server transfers
 - reworked file operations so progress can be tracked via websocket events and in the background

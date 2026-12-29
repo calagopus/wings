@@ -3,12 +3,13 @@ use crate::{
     server::{
         activity::{Activity, ActivityEvent},
         filesystem::{
-            RenameParents, RequestIgnored,
+            RenameParents, RequestIgnored, VIRTUAL_PATH_MESSAGE,
             archive::ArchiveFormat,
             cap::FileType,
             patch::{Patch, PatchError},
             trash::TrashSource,
             virtualfs::{AsyncWritableFileStream, IsIgnoredFn, resolve_copy_source},
+            wildcard::{self, WildcardError},
         },
     },
 };
@@ -147,6 +148,17 @@ impl ScheduleBackupSelector {
 
 fn patch_strip_default() -> usize {
     1
+}
+
+fn wildcard_error(server: &crate::server::Server, err: WildcardError) -> Cow<'static, str> {
+    match err {
+        WildcardError::Failed(message) => message,
+        WildcardError::Internal(err) => {
+            tracing::error!(server = %server.uuid, "failed to expand file patterns: {:#?}", err);
+
+            "failed to expand file patterns".into()
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -306,6 +318,8 @@ pub enum ScheduleAction {
         ignore_failure: bool,
         #[serde(default)]
         trash: bool,
+        #[serde(default)]
+        wildcards: bool,
 
         root: ScheduleDynamicParameter,
         files: Vec<compact_str::CompactString>,
@@ -320,6 +334,8 @@ pub enum ScheduleAction {
     CompressFiles {
         ignore_failure: bool,
         foreground: bool,
+        #[serde(default)]
+        wildcards: bool,
 
         root: ScheduleDynamicParameter,
         files: Vec<compact_str::CompactString>,
@@ -1435,18 +1451,44 @@ impl ScheduleAction {
                 });
             }
             ScheduleAction::DeleteFiles {
-                trash, root, files, ..
+                trash,
+                wildcards,
+                root,
+                files,
+                ..
             } => {
                 let raw_root = execution_context.resolve_required(root, "root")?;
 
                 let trash = *trash && server.filesystem.trash.is_enabled();
+                let sources = if *wildcards {
+                    wildcard::expand_removable(
+                        server,
+                        Path::new(&raw_root),
+                        files,
+                        &RequestIgnored::default(),
+                    )
+                    .await
+                    .map_err(|err| wildcard_error(server, err))?
+                } else {
+                    for file in files {
+                        if server
+                            .filesystem
+                            .async_is_protected_path(&Path::new(&raw_root).join(file))
+                            .await
+                        {
+                            return Err(VIRTUAL_PATH_MESSAGE.into());
+                        }
+                    }
 
-                for file in files {
+                    files.iter().map(PathBuf::from).collect()
+                };
+
+                for file in &sources {
                     let (source, filesystem) = server
                         .filesystem
                         .resolve_writable_fs(server, Path::new(&raw_root).join(file))
                         .await;
-                    if source == Path::new(&raw_root) {
+                    if source.as_os_str().is_empty() || source == Path::new(&raw_root) {
                         continue;
                     }
 
@@ -1501,7 +1543,7 @@ impl ScheduleAction {
                             err
                         );
 
-                        return Err(format!("failed to delete `{file}`").into());
+                        return Err(format!("failed to delete `{}`", file.display()).into());
                     }
                 }
 
@@ -1628,6 +1670,7 @@ impl ScheduleAction {
             }
             ScheduleAction::CompressFiles {
                 foreground,
+                wildcards,
                 root,
                 files,
                 format,
@@ -1680,6 +1723,19 @@ impl ScheduleAction {
                     .is_primary_server_fs()
                     .then(|| destination_path.clone());
 
+                let sources = if *wildcards {
+                    wildcard::expand_archivable(
+                        &filesystem,
+                        &root,
+                        files,
+                        excluded_destination.as_deref(),
+                    )
+                    .await
+                    .map_err(|err| wildcard_error(server, err))?
+                } else {
+                    files.iter().map(PathBuf::from).collect()
+                };
+
                 let bytes_processed = Arc::new(AtomicU64::new(0));
                 let bytes_total = Arc::new(AtomicU64::new(0));
                 let files_processed = Arc::new(AtomicU64::new(0));
@@ -1700,7 +1756,6 @@ impl ScheduleAction {
                         {
                             let state = state.clone();
                             let root = root.clone();
-                            let files = files.clone();
                             let format = *format;
                             let server = server.clone();
                             let filesystem = filesystem.clone();
@@ -1721,24 +1776,24 @@ impl ScheduleAction {
 
                                 let total_size = crate::server::filesystem::virtualfs::total_size(
                                     filesystem.clone(),
-                                    files.iter().map(|file| root.join(file)).collect(),
+                                    sources.iter().map(|source| root.join(source)).collect(),
                                 )
                                 .await?;
 
                                 bytes_total.store(total_size, std::sync::atomic::Ordering::Relaxed);
 
                                 crate::server::filesystem::archive::create::create_archive(
-    format,
-    server.filesystem.clone(),
-    writer,
-    &root,
-    files,
-    crate::server::filesystem::archive::create::ArchiveProgress::new(bytes_processed.clone(), files_processed.clone()),
-    ignored,
-    state.config.load().system.backups.compression_level,
-    state.config.load().api.file_compression_threads,
-)
-.await?;
+                                    format,
+                                    server.filesystem.clone(),
+                                    writer,
+                                    &root,
+                                    sources,
+                                    crate::server::filesystem::archive::create::ArchiveProgress::new(bytes_processed.clone(), files_processed.clone()),
+                                    ignored,
+                                    state.config.load().system.backups.compression_level,
+                                    state.config.load().api.file_compression_threads,
+                                )
+                                .await?;
 
                                 Ok(())
                             }
@@ -2247,11 +2302,74 @@ mod tests {
         Ok(found)
     }
 
+    fn delete(trash: bool, root: &str, files: &[&str]) -> ScheduleAction {
+        ScheduleAction::DeleteFiles {
+            ignore_failure: false,
+            trash,
+            wildcards: true,
+            root: raw(root),
+            files: files.iter().map(|file| (*file).into()).collect(),
+        }
+    }
+
+    fn compress(files: &[&str], format: ArchiveFormat, name: &str) -> ScheduleAction {
+        ScheduleAction::CompressFiles {
+            ignore_failure: false,
+            foreground: true,
+            wildcards: true,
+            root: raw("/"),
+            files: files.iter().map(|file| (*file).into()).collect(),
+            format,
+            name: raw(name),
+        }
+    }
+
+    async fn execute(server: &Server, action: &ScheduleAction) -> Result<(), anyhow::Error> {
+        action
+            .execute(
+                &server.app_state,
+                server,
+                &mut ScheduleExecutionContext::new(uuid::Uuid::new_v4()),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))
+    }
+
+    async fn mount_mods(server: &Server) -> Result<tempfile::TempDir, anyhow::Error> {
+        let source = tempfile::tempdir()?;
+        std::fs::create_dir(source.path().join("sub"))?;
+        std::fs::write(source.path().join("sub/nested.jar"), "nested jar")?;
+        std::fs::write(source.path().join("top.jar"), "top jar")?;
+        std::fs::create_dir_all(server.filesystem.base_path.join("game/mods"))?;
+
+        let source_path: compact_str::CompactString = source.path().to_string_lossy().into();
+        server
+            .app_state
+            .config
+            .mutate_in_place_for_testing()
+            .allowed_mounts = vec![source_path.clone()];
+        let mount = crate::server::configuration::Mount {
+            default: false,
+            target: "/home/container/game/mods".into(),
+            source: source_path,
+            read_only: false,
+        };
+        server
+            .configuration
+            .write()
+            .await
+            .mounts
+            .push(mount.clone());
+        server.filesystem.update_mounts(&[mount]);
+
+        Ok(source)
+    }
+
     // ScheduleAction::execute
     #[test]
     fn file_actions_cannot_take_denied_files_through_a_symlinked_directory()
     -> Result<(), anyhow::Error> {
-        let actions: [(&str, fn(&str) -> ScheduleAction); 4] = [
+        let actions: [(&str, fn(&str) -> ScheduleAction); 5] = [
             ("copy", |file| ScheduleAction::CopyFile {
                 ignore_failure: false,
                 foreground: true,
@@ -2269,10 +2387,18 @@ mod tests {
             ("compress", |file| ScheduleAction::CompressFiles {
                 ignore_failure: false,
                 foreground: true,
+                wildcards: false,
                 root: raw("/"),
                 files: vec![file.into()],
                 format: ArchiveFormat::Tar,
                 name: raw("out.tar"),
+            }),
+            ("wildcard compress", |file| {
+                compress(
+                    &[&file.replace(".txt", ".*")],
+                    ArchiveFormat::Tar,
+                    "out.tar",
+                )
             }),
             ("decompress", |file| ScheduleAction::DecompressFile {
                 ignore_failure: false,
@@ -2314,6 +2440,293 @@ mod tests {
                         .any(|path| *path != root.join("secret/ok.txt")),
                     "{name}"
                 );
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_stored_step_without_wildcards_takes_names_literally() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server) = Server::mock_in_tempdir().await;
+            let root = server.filesystem.base_path.to_path_buf();
+            std::fs::write(root.join("*"), "star")?;
+            std::fs::write(root.join("keep.txt"), "keep")?;
+
+            let action: ScheduleAction = serde_json::from_value(serde_json::json!({
+                "type": "compress_files",
+                "ignore_failure": false,
+                "foreground": true,
+                "root": "/",
+                "files": ["*"],
+                "format": "tar",
+                "name": "out.tar",
+            }))?;
+            execute(&server, &action).await?;
+            let mut archive = tar::Archive::new(std::fs::File::open(root.join("out.tar"))?);
+            let mut names = Vec::new();
+            for entry in archive.entries()? {
+                names.push(entry?.path()?.into_owned());
+            }
+            assert_eq!(names, [PathBuf::from("*")]);
+
+            let action: ScheduleAction = serde_json::from_value(serde_json::json!({
+                "type": "delete_files",
+                "root": "/",
+                "files": ["*"],
+            }))?;
+            execute(&server, &action).await?;
+            assert!(!root.join("*").exists());
+            assert!(root.join("keep.txt").exists());
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_invalid_wildcard_fails_before_anything_is_deleted() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server) = Server::mock_in_tempdir().await;
+            let root = server.filesystem.base_path.to_path_buf();
+            std::fs::create_dir(root.join("logs"))?;
+            std::fs::write(root.join("logs/a.log"), "log")?;
+
+            for invalid in ["../*", "logs/../*", "[ab"] {
+                assert!(
+                    execute(&server, &delete(false, "/", &["logs/*", invalid]))
+                        .await
+                        .is_err(),
+                    "{invalid}"
+                );
+                assert!(root.join("logs/a.log").exists(), "{invalid}");
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wildcard_deletes_spare_protected_entries() -> Result<(), anyhow::Error> {
+        let cases: &[&[&str]] = &[
+            &["*"],
+            &["**/*"],
+            &["junk.txt", "game/*", "secret/*", "peek/*", ".trash/*"],
+        ];
+
+        tokio_test::block_on(async {
+            for patterns in cases {
+                let (_temp, server) = Server::mock_in_tempdir().await;
+                let root = server.filesystem.base_path.to_path_buf();
+                let source = mount_mods(&server).await?;
+                std::fs::create_dir_all(root.join(".trash/entry"))?;
+                std::fs::create_dir(root.join("secret"))?;
+                std::fs::write(root.join(".trash/entry/old.txt"), "trashed")?;
+                std::fs::write(root.join("secret/key.txt"), "denied")?;
+                std::fs::write(root.join("junk.txt"), "junk")?;
+                std::os::unix::fs::symlink("secret", root.join("peek"))?;
+                server.filesystem.update_ignored(&["/secret/key.txt"]).await;
+
+                execute(&server, &delete(false, "/", patterns)).await?;
+
+                assert!(!root.join("junk.txt").exists(), "{patterns:?}");
+                for kept in [
+                    root.join("game/mods"),
+                    root.join("secret/key.txt"),
+                    root.join(".trash/entry/old.txt"),
+                    source.path().join("top.jar"),
+                    source.path().join("sub/nested.jar"),
+                ] {
+                    assert!(kept.exists(), "{patterns:?} {}", kept.display());
+                }
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wildcard_deletes_work_inside_a_named_mount() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            for (dir, pattern) in [("/game/mods", "*.jar"), ("/", "game/mods/*.jar")] {
+                let (_temp, server) = Server::mock_in_tempdir().await;
+                let source = mount_mods(&server).await?;
+
+                execute(&server, &delete(false, dir, &[pattern])).await?;
+
+                assert!(!source.path().join("top.jar").exists(), "{dir} {pattern}");
+                assert!(
+                    source.path().join("sub/nested.jar").exists(),
+                    "{dir} {pattern}"
+                );
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn deletes_naming_a_mount_leave_everything_in_place() -> Result<(), anyhow::Error> {
+        let cases: &[(bool, &str, &[&str])] = &[
+            (false, "/", &["junk.txt", "game/mods"]),
+            (true, "/", &["junk.txt", "game/mods"]),
+            (false, "/", &["junk.txt", "game"]),
+            (true, "/", &["junk.txt", "game"]),
+            (false, "/game/mods", &["top.jar", "."]),
+            (false, "/", &["."]),
+        ];
+
+        tokio_test::block_on(async {
+            for (wildcards, dir, files) in cases {
+                let (_temp, server) = Server::mock_in_tempdir().await;
+                let root = server.filesystem.base_path.to_path_buf();
+                let source = mount_mods(&server).await?;
+                std::fs::write(root.join("junk.txt"), "junk")?;
+
+                let result = execute(
+                    &server,
+                    &ScheduleAction::DeleteFiles {
+                        ignore_failure: false,
+                        trash: false,
+                        wildcards: *wildcards,
+                        root: raw(dir),
+                        files: files.iter().map(|file| (*file).into()).collect(),
+                    },
+                )
+                .await;
+
+                let names_server_root = *dir == "/" && *files == ["."];
+                assert!(
+                    result.is_err() || names_server_root,
+                    "{wildcards} {dir} {files:?}"
+                );
+                for kept in [
+                    root.join("junk.txt"),
+                    root.join("game/mods"),
+                    source.path().join("top.jar"),
+                    source.path().join("sub/nested.jar"),
+                ] {
+                    assert!(
+                        kept.exists(),
+                        "{wildcards} {dir} {files:?} {}",
+                        kept.display()
+                    );
+                }
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_literal_delete_reaches_a_file_inside_a_mount() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            for wildcards in [false, true] {
+                let (_temp, server) = Server::mock_in_tempdir().await;
+                let source = mount_mods(&server).await?;
+
+                execute(
+                    &server,
+                    &ScheduleAction::DeleteFiles {
+                        ignore_failure: false,
+                        trash: false,
+                        wildcards,
+                        root: raw("/"),
+                        files: vec!["game/mods/top.jar".into()],
+                    },
+                )
+                .await?;
+
+                assert!(!source.path().join("top.jar").exists(), "{wildcards}");
+                assert!(source.path().join("sub/nested.jar").exists(), "{wildcards}");
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn overlapping_wildcards_trash_each_topmost_match_once() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server) = Server::mock_in_tempdir().await;
+            let root = server.filesystem.base_path.to_path_buf();
+            server.filesystem.trash.update(Some(
+                crate::server::configuration::ServerConfigurationTrash {
+                    retention: 60,
+                    usage_threshold: None,
+                },
+            ));
+            std::fs::create_dir(root.join("logs"))?;
+            std::fs::write(root.join("logs/a.log"), "nested log")?;
+            std::fs::write(root.join("b.log"), "top log")?;
+            std::fs::write(root.join("keep.txt"), "keep")?;
+
+            let action = delete(true, "/", &["**/*.log", "logs", "b.*"]);
+            execute(&server, &action).await?;
+            for (contents, name) in [("nested log", "logs/a.log"), ("top log", "b.log")] {
+                let found = holders(&root, contents.as_bytes())?;
+                assert!(
+                    matches!(found.as_slice(), [path]
+                        if path.starts_with(root.join(".trash")) && path.ends_with(name)),
+                    "{found:?}"
+                );
+            }
+            assert!(root.join("keep.txt").exists());
+
+            execute(&server, &action).await?;
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wildcard_compression_excludes_its_own_output() -> Result<(), anyhow::Error> {
+        tokio_test::block_on(async {
+            let (_temp, server) = Server::mock_in_tempdir().await;
+            let root = server.filesystem.base_path.to_path_buf();
+            std::fs::create_dir(root.join("logs"))?;
+            std::fs::write(root.join("logs/a.log"), "log")?;
+            std::fs::write(root.join("keep.txt"), "keep")?;
+
+            let action = compress(&["logs/*", "*", "**/*.log"], ArchiveFormat::Zip, "out.zip");
+            for run in ["first", "second"] {
+                execute(&server, &action).await?;
+
+                let archive = zip::ZipArchive::new(std::fs::File::open(root.join("out.zip"))?)?;
+                let mut names = Vec::new();
+                for name in archive.file_names() {
+                    let name = name?.into_owned();
+                    if !name.ends_with('/') {
+                        names.push(name);
+                    }
+                }
+                names.sort();
+                assert_eq!(names, ["keep.txt", "logs/a.log"], "{run}");
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wildcard_compression_without_matches_keeps_the_existing_archive() -> Result<(), anyhow::Error>
+    {
+        tokio_test::block_on(async {
+            let (_temp, server) = Server::mock_in_tempdir().await;
+            let archive = server.filesystem.base_path.join("out.tar");
+            std::fs::write(&archive, "previous archive")?;
+
+            for pattern in ["*.none", "out.*"] {
+                assert!(
+                    execute(
+                        &server,
+                        &compress(&[pattern], ArchiveFormat::Tar, "out.tar")
+                    )
+                    .await
+                    .is_err(),
+                    "{pattern}"
+                );
+                assert_eq!(std::fs::read(&archive)?, b"previous archive", "{pattern}");
             }
 
             Ok(())
