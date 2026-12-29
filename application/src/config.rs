@@ -1455,6 +1455,8 @@ nestify::nest! {
             pub tmpfs_size: MiB,
             #[serde(default)]
             pub shm_size: MiB,
+            #[serde(default)]
+            pub container_runtime: crate::server::executor::docker::runtime::ContainerRuntimeKind,
             #[serde(default = "docker_container_pid_limit")]
             pub container_pid_limit: u64,
             #[serde(default = "docker_container_apply_seccomp")]
@@ -1791,6 +1793,7 @@ pub const FORBIDDEN_PATHS: &[&str] = &[
     "docker.network.mode",
     "docker.userns_mode",
     "docker.mount_options",
+    "docker.container_runtime",
     "docker.container_apply_seccomp",
     "docker.container_no_new_privileges_whitelist",
     "docker.container_namespaces_whitelist",
@@ -2964,6 +2967,31 @@ mod tests {
             BTreeMap::from([("AWS_REGION".to_string(), "us-east-1".to_string())])
         );
         assert_eq!(config.system.backups.restic.retry_lock_seconds, 99);
+    }
+
+    #[test]
+    fn container_runtime_defaults_to_auto_and_cannot_be_changed_by_panel_patches() {
+        use crate::server::executor::docker::runtime::ContainerRuntimeKind;
+
+        assert_eq!(
+            from_yaml("{}").docker.container_runtime,
+            ContainerRuntimeKind::Auto
+        );
+
+        let config = from_yaml("docker:\n  container_runtime: gvisor\n");
+        let mut doc = serde_json::to_value(config).expect("config should serialize");
+        let mut patch = serde_json::json!({
+            "docker": { "container_runtime": "auto" },
+            "debug": true
+        });
+        crate::utils::strip_paths(&mut patch, FORBIDDEN_PATHS);
+        json_patch::merge(&mut doc, &patch);
+        let config: InnerConfig = serde_json::from_value(doc).expect("config should deserialize");
+        assert_eq!(
+            config.docker.container_runtime,
+            ContainerRuntimeKind::Gvisor
+        );
+        assert!(config.debug);
     }
 
     #[test]

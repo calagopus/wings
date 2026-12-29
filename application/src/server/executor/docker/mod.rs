@@ -18,6 +18,9 @@ pub mod cgroup;
 pub mod host_mounts;
 #[cfg(unix)]
 pub mod lxcfs;
+pub mod runtime;
+
+use runtime::ContainerRuntimeKind;
 
 pub fn split_image_reference(image: &str) -> (&str, &str) {
     match image.rsplit_once(':') {
@@ -592,8 +595,20 @@ impl crate::server::configuration::ServerConfiguration {
             config.load().docker.network.mode.clone()
         };
 
+        let runtime_kind = config.load().docker.container_runtime;
+        let runtime = runtime_kind.resolve(ENGINE_PODMAN.get().copied(), &network_mode)?;
+
         let resources = self.convert_container_resources(config);
         let sysctls = convert_sysctls(config, &network_mode);
+
+        if runtime_kind.has_fixed_size()
+            && (self.build.memory_limit <= 0 || self.build.cpu_limit <= 0)
+        {
+            tracing::warn!(
+                server = %self.uuid,
+                "server has no memory or cpu limit, its VM is sized by default_memory and default_vcpus of the runtime configuration instead"
+            );
+        }
 
         if resources.blkio_weight.is_some() && !cgroup::io_weight_effective() {
             static WARNED_IO_WEIGHT: OnceLock<()> = OnceLock::new();
@@ -613,7 +628,7 @@ impl crate::server::configuration::ServerConfiguration {
         );
 
         #[cfg(unix)]
-        if config.load().docker.lxcfs.enabled {
+        if config.load().docker.lxcfs.enabled && runtime_kind.uses_host_kernel() {
             let directory = {
                 let config = config.load();
                 config.docker.lxcfs.directory.as_path(&config)
@@ -632,6 +647,7 @@ impl crate::server::configuration::ServerConfiguration {
         Ok(bollard::plugin::ContainerCreateBody {
             exposed_ports: Some(self.convert_allocations_exposed()),
             host_config: Some(bollard::plugin::HostConfig {
+                runtime,
                 memory: resources.memory,
                 memory_reservation: memory_reservation(&resources),
                 memory_swap: resources.memory_swap,
@@ -1111,8 +1127,11 @@ impl DockerExecutor {
         staging_target: &str,
         security_opt: Vec<String>,
         mask_trash: bool,
-    ) -> bollard::plugin::HostConfig {
+    ) -> Result<bollard::plugin::HostConfig, anyhow::Error> {
         let config = self.app_config.load();
+        let runtime_kind = config.docker.container_runtime;
+        let runtime =
+            runtime_kind.resolve(ENGINE_PODMAN.get().copied(), &config.docker.network.mode)?;
         let (mounts, binds) = split_binds(
             vec![
                 bollard::plugin::Mount {
@@ -1137,8 +1156,15 @@ impl DockerExecutor {
             &config.docker.mount_options,
         );
 
-        bollard::plugin::HostConfig {
-            memory: resources.memory,
+        let memory = if runtime_kind.has_fixed_size() {
+            resources.memory.or(resources.memory_reservation)
+        } else {
+            resources.memory
+        };
+
+        Ok(bollard::plugin::HostConfig {
+            runtime,
+            memory,
             memory_reservation: memory_reservation(&resources),
             memory_swap: resources.memory_swap,
             cpu_quota: resources.cpu_quota,
@@ -1185,7 +1211,7 @@ impl DockerExecutor {
             security_opt: Some(security_opt),
             userns_mode: string_to_option(&config.docker.userns_mode),
             ..Default::default()
-        }
+        })
     }
 
     #[inline]
@@ -1729,6 +1755,14 @@ impl DockerProcessHandle {
                         .inspect_container_settled(&stats_id, None)
                         .await
                     {
+                        Ok(inspect)
+                            if !ContainerRuntimeKind::from_host_config(
+                                inspect.host_config.as_ref(),
+                            )
+                            .supports_cgroup_stats() =>
+                        {
+                            StatsSource::Api
+                        }
                         Ok(inspect) => {
                             match inspect
                                 .state
@@ -3057,11 +3091,15 @@ impl super::ServerExecutor for DockerExecutor {
         }
 
         let bandwidth = server.configuration.read().await.build.bandwidth;
-        if bandwidth.is_limited()
-            && self.bandwidth.enabled()
-            && let Err(err) = self.bandwidth.ready().await
-        {
-            return Err(err.context("failed to apply bandwidth limits"));
+        if bandwidth.is_limited() && self.bandwidth.enabled() {
+            let runtime_kind = self.app_config.load().docker.container_runtime;
+
+            if let Err(err) = runtime_kind.ensure_bandwidth(bandwidth) {
+                return Err(err.context("failed to apply bandwidth limits"));
+            }
+            if let Err(err) = self.bandwidth.ready().await {
+                return Err(err.context("failed to apply bandwidth limits"));
+            }
         }
 
         let container = self
@@ -3226,6 +3264,16 @@ impl super::ServerExecutor for DockerExecutor {
         drop(server_config);
 
         let tmp_dir = self.app_config.tmp_data_path(server.uuid);
+        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
+        let host_config = self.installer_host_config(
+            &server.filesystem.base(),
+            resources,
+            &tmp_dir,
+            "/mnt/install",
+            security_opt,
+            mask_trash,
+        )?;
+
         async {
             tokio::fs::create_dir_all(&tmp_dir).await?;
             super::super::installation::ServerInstaller::create_install_file(
@@ -3264,17 +3312,8 @@ impl super::ServerExecutor for DockerExecutor {
             )
         })?;
 
-        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
-
         let bollard_config = bollard::plugin::ContainerCreateBody {
-            host_config: Some(self.installer_host_config(
-                &server.filesystem.base(),
-                resources,
-                &tmp_dir,
-                "/mnt/install",
-                security_opt,
-                mask_trash,
-            )),
+            host_config: Some(host_config),
             cmd: Some(vec![
                 script.entrypoint.to_string(),
                 "/mnt/install/install.sh".to_string(),
@@ -3424,6 +3463,16 @@ impl super::ServerExecutor for DockerExecutor {
         let suffix = rand::distr::Alphanumeric.sample_string(&mut rand::rng(), 8);
         let tmp_dir = self.app_config.tmp_data_path(server.uuid);
         let script_dir = tmp_dir.join(format!("script-{suffix}"));
+        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
+        let host_config = self.installer_host_config(
+            &server.filesystem.base(),
+            resources,
+            &script_dir,
+            "/mnt/script",
+            security_opt,
+            mask_trash,
+        )?;
+
         let staged = async {
             tokio::fs::create_dir_all(&script_dir).await?;
             tokio::fs::write(
@@ -3452,17 +3501,8 @@ impl super::ServerExecutor for DockerExecutor {
             ));
         }
 
-        let mask_trash = server.filesystem.prepare_trash_for_installer().await;
-
         let bollard_config = bollard::plugin::ContainerCreateBody {
-            host_config: Some(self.installer_host_config(
-                &server.filesystem.base(),
-                resources,
-                &script_dir,
-                "/mnt/script",
-                security_opt,
-                mask_trash,
-            )),
+            host_config: Some(host_config),
             cmd: Some(vec![
                 script.entrypoint.to_string(),
                 "/mnt/script/script.sh".to_string(),

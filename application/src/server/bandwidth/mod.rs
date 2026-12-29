@@ -29,7 +29,10 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::{HELPER_ARG, helper_main};
 
-use crate::server::firewall::runner::{CommandRunner, DockerHelper, HelperContainer};
+use crate::server::{
+    executor::docker::runtime::ContainerRuntimeKind,
+    firewall::runner::{CommandRunner, DockerHelper, HelperContainer},
+};
 use anyhow::{Context, bail, ensure};
 use limits::BandwidthLimits;
 use serde::{Deserialize, Serialize};
@@ -302,6 +305,12 @@ async fn shaped_pid(
             "bandwidth limits require a bridge network"
         );
 
+        return Ok(None);
+    }
+
+    let runtime_kind = ContainerRuntimeKind::from_host_config(Some(&host_config));
+    runtime_kind.ensure_bandwidth(limits)?;
+    if !runtime_kind.supports_bandwidth_shaping() {
         return Ok(None);
     }
 

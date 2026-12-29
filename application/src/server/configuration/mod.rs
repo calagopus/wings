@@ -1,3 +1,4 @@
+use crate::server::executor::docker::runtime::ContainerRuntimeKind;
 use anyhow::Context;
 use compact_str::ToCompactString;
 use serde::{Deserialize, Serialize};
@@ -564,13 +565,14 @@ impl ServerConfigurationEgg {
 }
 
 impl ServerConfigurationBuild {
-    pub fn has_pending_restart(&self, other: &Self) -> bool {
+    pub fn has_pending_restart(&self, other: &Self, runtime: ContainerRuntimeKind) -> bool {
         self.memory_limit != other.memory_limit
             || self.overhead_memory != other.overhead_memory
             || self.swap != other.swap
             || self.io_weight != other.io_weight
             || self.threads != other.threads
             || self.oom_disabled != other.oom_disabled
+            || (runtime.has_fixed_size() && self.cpu_limit != other.cpu_limit)
     }
 }
 
@@ -678,7 +680,8 @@ impl ServerConfiguration {
                     .to_compact_string(),
                 read_only: true,
             });
-            if !config.load().system.user.rootless.enabled
+            if config.load().docker.container_runtime.uses_host_kernel()
+                && !config.load().system.user.rootless.enabled
                 && tokio::fs::metadata("/sys/class/dmi/id/product_uuid")
                     .await
                     .is_ok()

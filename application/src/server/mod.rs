@@ -929,9 +929,10 @@ impl Server {
                     || old_configuration.mounts != configuration_lock.mounts
                     || old_configuration.devices != configuration_lock.devices
                     || old_configuration.container != configuration_lock.container
-                    || old_configuration
-                        .build
-                        .has_pending_restart(&configuration_lock.build))
+                    || old_configuration.build.has_pending_restart(
+                        &configuration_lock.build,
+                        self.app_state.config.load().docker.container_runtime,
+                    ))
             {
                 self.state.set_pending_restart(true);
             }
