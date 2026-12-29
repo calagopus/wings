@@ -1,5 +1,6 @@
 use crate::server::websocket::{WebsocketEvent, WebsocketMessage};
 use compact_str::ToCompactString;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, RwLock};
@@ -408,10 +409,70 @@ impl Schedule {
         self.trigger_tasks = tasks;
     }
 
+    pub async fn abort_run(&mut self, server: &crate::server::Server) {
+        self.executor_task.abort();
+        if !self.executor_task.is_finished() {
+            (&mut self.executor_task).await.ok();
+        }
+
+        self.executor_notifier.notified().now_or_never();
+        self.executor_skip_notifier.notified().now_or_never();
+        self.next_execution_context.lock().await.take();
+
+        let running = self.status.read().await.running;
+        if running {
+            Self::complete_run(
+                server,
+                self.uuid,
+                &self.status,
+                &self.completion_status,
+                false,
+            )
+            .await;
+        }
+    }
+
+    async fn complete_run(
+        server: &crate::server::Server,
+        uuid: uuid::Uuid,
+        status: &RwLock<ScheduleStatus>,
+        completion_status: &Mutex<Option<ApiScheduleCompletionStatus>>,
+        successful: bool,
+    ) {
+        let mut status_lock = status.write().await;
+        let mut completion_status_lock = completion_status.lock().await;
+
+        tracing::debug!(server = %server.uuid, schedule = %uuid, successful, errors = ?status_lock.errors, "schedule run completed");
+
+        status_lock.running = false;
+        status_lock.step = None;
+
+        let timestamp = jiff::Timestamp::now();
+
+        server
+            .websocket
+            .send(
+                WebsocketMessage::builder(WebsocketEvent::ServerScheduleCompleted)
+                    .arg(uuid.to_compact_string())
+                    .arg(successful.to_compact_string())
+                    .arg(timestamp.to_string())
+                    .build(),
+            )
+            .ok();
+
+        *completion_status_lock = Some(ApiScheduleCompletionStatus {
+            uuid,
+            successful,
+            errors: status_lock.errors.clone(),
+            timestamp,
+        });
+        server.schedules.notify_completed();
+    }
+
     pub async fn recreate_executor(&mut self, server: crate::server::Server) {
         tracing::debug!(server = %server.uuid, schedule = %self.uuid, "recreating executor task");
 
-        self.executor_task.abort();
+        self.abort_run(&server).await;
         self.executor_task = Self::create_executor_task(
             server,
             self.uuid,
@@ -467,8 +528,12 @@ impl Schedule {
                 let raw_actions = Arc::clone(&*raw_actions_lock);
                 drop(raw_actions_lock);
 
-                let mut errors = HashMap::new();
                 let mut successful = true;
+
+                let mut status_lock = status.write().await;
+                status_lock.running = true;
+                status_lock.errors.clear();
+                drop(status_lock);
 
                 server
                     .websocket
@@ -493,7 +558,6 @@ impl Schedule {
 
                 if let Err((action_uuid, err)) = validate_action_structure(&raw_actions) {
                     successful = false;
-                    errors.insert(action_uuid, err.clone());
                     status.write().await.errors.insert(action_uuid, err.clone());
 
                     server
@@ -510,10 +574,7 @@ impl Schedule {
                     let mut condition_stack: Vec<ConditionFrame> = Vec::new();
 
                     for raw_action in raw_actions.iter() {
-                        let mut status_lock = status.write().await;
-                        status_lock.running = true;
-                        status_lock.step = Some(raw_action.uuid);
-                        drop(status_lock);
+                        status.write().await.step = Some(raw_action.uuid);
 
                         match &raw_action.action {
                             actions::ScheduleAction::If { condition } => {
@@ -594,7 +655,6 @@ impl Schedule {
                         {
                             Ok(()) => {}
                             Err(err) => {
-                                errors.insert(raw_action.uuid, err.clone());
                                 status
                                     .write()
                                     .await
@@ -623,33 +683,7 @@ impl Schedule {
                     }
                 }
 
-                tracing::debug!(server = %server.uuid, schedule = %uuid, errors = ?errors, "schedule actions executed");
-
-                let mut status_lock = status.write().await;
-                status_lock.running = false;
-                status_lock.step = None;
-                drop(status_lock);
-
-                let timestamp = jiff::Timestamp::now();
-
-                server
-                    .websocket
-                    .send(
-                        WebsocketMessage::builder(WebsocketEvent::ServerScheduleCompleted)
-                            .arg(uuid.to_compact_string())
-                            .arg(successful.to_compact_string())
-                            .arg(timestamp.to_string())
-                            .build(),
-                    )
-                    .ok();
-
-                *completion_status.lock().await = Some(ApiScheduleCompletionStatus {
-                    uuid,
-                    successful,
-                    errors,
-                    timestamp,
-                });
-                server.schedules.notify_completed();
+                Self::complete_run(&server, uuid, &status, &completion_status, successful).await;
 
                 server
                     .schedules
@@ -907,7 +941,12 @@ impl Drop for Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::configuration::ScheduleAction as RawAction;
+    use crate::server::{
+        Server,
+        configuration::{Schedule as RawSchedule, ScheduleAction as RawAction},
+        websocket::{WebsocketEvent, WebsocketMessage},
+    };
+    use tokio::sync::broadcast::Receiver;
 
     fn raw(action: actions::ScheduleAction) -> RawAction {
         RawAction {
@@ -1197,5 +1236,194 @@ mod tests {
             }
             _ => panic!("expected cron trigger"),
         }
+    }
+
+    fn raw_schedule(action: RawAction) -> RawSchedule {
+        RawSchedule {
+            uuid: uuid::Uuid::new_v4(),
+            triggers: vec![],
+            condition: conditions::ScheduleCondition::None,
+            actions: vec![action],
+        }
+    }
+
+    fn long_sleep() -> RawAction {
+        raw(actions::ScheduleAction::Sleep { duration: 60_000 })
+    }
+
+    async fn next_message(
+        rx: &mut Receiver<WebsocketMessage>,
+        schedule: uuid::Uuid,
+    ) -> Option<WebsocketMessage> {
+        let schedule = schedule.to_string();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let message = rx.recv().await.unwrap();
+                if message.args.first().is_some_and(|a| a.as_str() == schedule) {
+                    return message;
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    async fn expect_step(rx: &mut Receiver<WebsocketMessage>, schedule: uuid::Uuid) {
+        let started = next_message(rx, schedule).await.expect("no started event");
+        assert!(matches!(
+            started.event,
+            WebsocketEvent::ServerScheduleStarted
+        ));
+        let step = next_message(rx, schedule).await.expect("no step event");
+        assert!(matches!(
+            step.event,
+            WebsocketEvent::ServerScheduleStepStatus
+        ));
+    }
+
+    async fn expect_completed(
+        rx: &mut Receiver<WebsocketMessage>,
+        schedule: uuid::Uuid,
+        successful: &str,
+    ) {
+        let completed = next_message(rx, schedule)
+            .await
+            .expect("no completed event");
+        assert!(matches!(
+            completed.event,
+            WebsocketEvent::ServerScheduleCompleted
+        ));
+        assert_eq!(completed.args[1].as_str(), successful);
+    }
+
+    // Schedule::abort_run
+    #[test]
+    fn abort_mid_run_finalizes_the_run_as_unsuccessful() {
+        Server::with_mock(|server| async move {
+            tokio::time::pause();
+            let mut rx = server.websocket.subscribe();
+            let mut schedule = Schedule::new(server.clone(), raw_schedule(long_sleep()));
+
+            schedule.trigger(true);
+            expect_step(&mut rx, schedule.uuid).await;
+            assert!(schedule.status.read().await.running);
+
+            schedule.abort_run(&server).await;
+
+            {
+                let status = schedule.status.read().await;
+                assert!(!status.running);
+                assert_eq!(status.step, None);
+            }
+            {
+                let completion = schedule.completion_status.lock().await;
+                let completion = completion.as_ref().expect("no completion record");
+                assert_eq!(completion.uuid, schedule.uuid);
+                assert!(!completion.successful);
+            }
+            expect_completed(&mut rx, schedule.uuid, "false").await;
+            assert!(next_message(&mut rx, schedule.uuid).await.is_none());
+        });
+    }
+
+    #[test]
+    fn abort_while_idle_leaves_the_last_completion_untouched() {
+        Server::with_mock(|server| async move {
+            tokio::time::pause();
+            let mut rx = server.websocket.subscribe();
+            let mut schedule = Schedule::new(server.clone(), raw_schedule(sleep()));
+
+            schedule.abort_run(&server).await;
+            assert!(next_message(&mut rx, schedule.uuid).await.is_none());
+            assert!(schedule.completion_status.lock().await.is_none());
+
+            schedule.recreate_executor(server.clone()).await;
+            schedule.trigger(true);
+            expect_step(&mut rx, schedule.uuid).await;
+            expect_completed(&mut rx, schedule.uuid, "true").await;
+            assert!(next_message(&mut rx, schedule.uuid).await.is_none());
+
+            schedule.abort_run(&server).await;
+            assert!(next_message(&mut rx, schedule.uuid).await.is_none());
+            let completion = schedule.completion_status.lock().await;
+            assert!(completion.as_ref().is_some_and(|c| c.successful));
+        });
+    }
+
+    // Schedule::recreate_executor
+    #[test]
+    fn recreate_drops_queued_triggers_but_accepts_new_ones() {
+        Server::with_mock(|server| async move {
+            tokio::time::pause();
+            let mut rx = server.websocket.subscribe();
+            let mut schedule = Schedule::new(server.clone(), raw_schedule(long_sleep()));
+
+            schedule.trigger(true);
+            expect_step(&mut rx, schedule.uuid).await;
+            schedule.trigger(true);
+
+            schedule.recreate_executor(server.clone()).await;
+            expect_completed(&mut rx, schedule.uuid, "false").await;
+            assert!(next_message(&mut rx, schedule.uuid).await.is_none());
+
+            schedule.trigger(true);
+            expect_step(&mut rx, schedule.uuid).await;
+            assert!(schedule.status.read().await.running);
+        });
+    }
+
+    // ScheduleManager::update_schedules
+    #[test]
+    fn removing_a_running_schedule_finalizes_it_and_keeps_others_running() {
+        Server::with_mock(|server| async move {
+            tokio::time::pause();
+            let removed = raw_schedule(long_sleep());
+            let kept = raw_schedule(long_sleep());
+            let (removed_uuid, kept_uuid) = (removed.uuid, kept.uuid);
+            let mut removed_rx = server.websocket.subscribe();
+            let mut kept_rx = server.websocket.subscribe();
+
+            server.configuration.write().await.schedules = vec![removed, kept.clone()];
+            server.schedules.update_schedules(server.clone()).await;
+
+            let (status, completion_status) = {
+                let schedules = server.schedules.get_schedules().await;
+                for schedule in schedules.iter() {
+                    schedule.trigger(true);
+                }
+                let removed = schedules.iter().find(|s| s.uuid == removed_uuid).unwrap();
+
+                (
+                    Arc::clone(&removed.status),
+                    Arc::clone(&removed.completion_status),
+                )
+            };
+            expect_step(&mut removed_rx, removed_uuid).await;
+            expect_step(&mut kept_rx, kept_uuid).await;
+
+            server.configuration.write().await.schedules = vec![kept];
+            server.schedules.update_schedules(server.clone()).await;
+
+            {
+                let status = status.read().await;
+                assert!(!status.running);
+                assert_eq!(status.step, None);
+            }
+            assert!(
+                completion_status
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|c| !c.successful)
+            );
+            expect_completed(&mut removed_rx, removed_uuid, "false").await;
+
+            assert!(next_message(&mut kept_rx, kept_uuid).await.is_none());
+            let schedules = server.schedules.get_schedules().await;
+            assert_eq!(schedules.len(), 1);
+            assert_eq!(schedules[0].uuid, kept_uuid);
+            assert!(schedules[0].status.read().await.running);
+        });
     }
 }

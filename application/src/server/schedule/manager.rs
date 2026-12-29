@@ -63,11 +63,13 @@ impl ScheduleManager {
         let mut schedules = self.schedules.write().await;
         let raw_schedules = &server.configuration.read().await.schedules;
 
-        schedules.retain(|s| {
-            raw_schedules
+        for mut schedule in schedules.extract_if(.., |s| {
+            !raw_schedules
                 .iter()
                 .any(|raw_schedule| raw_schedule.uuid == s.uuid)
-        });
+        }) {
+            schedule.abort_run(&server).await;
+        }
 
         for raw_schedule in raw_schedules.iter() {
             let schedule = schedules.iter_mut().find(|s| s.uuid == raw_schedule.uuid);
