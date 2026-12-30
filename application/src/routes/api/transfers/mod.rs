@@ -619,6 +619,7 @@ mod post {
                                     server = %server.uuid,
                                     "server transfer completed successfully"
                                 );
+                                server.filesystem.trash.load(&server.filesystem).await;
                                 if state
                                     .config
                                     .client
@@ -678,6 +679,7 @@ mod post {
                                     server = %server.uuid,
                                     "server transfer completed successfully"
                                 );
+                                server.filesystem.trash.load(&server.filesystem).await;
                                 if state
                                     .config
                                     .client
@@ -788,4 +790,196 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
             )),
         )
         .with_state(state.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::filesystem::RequestIgnored;
+    use axum::extract::FromRequest;
+
+    async fn destination(uuid: uuid::Uuid) -> (tempfile::TempDir, State) {
+        let raw_server = serde_json::json!({
+            "settings": crate::server::configuration::ServerConfiguration::mock(uuid),
+            "process_configuration": {},
+        });
+        let panel = axum::Router::new()
+            .route(
+                &format!("/api/remote/servers/{uuid}"),
+                axum::routing::get(|| async { axum::Json(raw_server) }),
+            )
+            .route(
+                &format!("/api/remote/servers/{uuid}/transfer/success"),
+                axum::routing::post(|| async { axum::Json(serde_json::json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, panel).await });
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = crate::routes::AppState::mock();
+        let config = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().config).unwrap();
+        {
+            let inner = config.mutate_in_place_for_testing();
+            inner.remote = remote;
+            inner.system.root_directory =
+                crate::config::SystemPath::new(temp.path().to_string_lossy().into_owned());
+            inner.system.disk_check_use_inotify = false;
+            #[cfg(unix)]
+            {
+                inner.system.user.uid = rustix::process::geteuid().as_raw();
+                inner.system.user.gid = rustix::process::getegid().as_raw();
+            }
+        }
+        config.client = crate::remote::client::Client::new(&config.load(), true);
+
+        (temp, state)
+    }
+
+    fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            builder
+                .append_data(&mut header, path, data.as_bytes())
+                .unwrap();
+        }
+
+        builder.into_inner().unwrap()
+    }
+
+    fn trash_archive(entry: uuid::Uuid) -> Vec<u8> {
+        let meta = serde_json::json!({
+            "path": "config/a.txt",
+            "name": "a.txt",
+            "directory": false,
+            "size": 5,
+            "deleted": "2026-12-01T00:00:00Z",
+            "source": "api",
+        });
+
+        archive(&[
+            (&format!(".trash/{entry}/meta.json"), &meta.to_string()),
+            (&format!(".trash/{entry}/a.txt"), "hello"),
+        ])
+    }
+
+    async fn transfer(
+        state: &State,
+        uuid: uuid::Uuid,
+        multiplex: Option<(&'static str, &'static str)>,
+        archive: &[u8],
+    ) -> axum::http::StatusCode {
+        let now = jiff::Timestamp::now().as_second();
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &serde_json::json!({
+                "scope": "transfer",
+                "iss": "panel",
+                "aud": ["wings"],
+                "sub": uuid,
+                "exp": now + 60,
+                "iat": now,
+                "jti": uuid::Uuid::new_v4(),
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(state.config.load().token.as_bytes()).unwrap(),
+        )
+        .unwrap();
+
+        let mut body = b"--B\r\nContent-Disposition: form-data; name=\"archive\"; filename=\"archive.tar\"\r\nContent-Type: application/x-tar\r\n\r\n".to_vec();
+        body.extend_from_slice(archive);
+        body.extend_from_slice(
+            format!(
+                "\r\n--B\r\nContent-Disposition: form-data; name=\"checksum\"; filename=\"checksum\"\r\nContent-Type: text/plain\r\n\r\n{}\r\n--B--\r\n",
+                hex::encode(sha2::Sha256::digest(archive))
+            )
+            .as_bytes(),
+        );
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some((name, value)) = multiplex {
+            headers.insert(name, value.parse().unwrap());
+        }
+
+        let request = axum::http::Request::builder()
+            .header("Content-Type", "multipart/form-data; boundary=B")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let multipart = axum::extract::Multipart::from_request(request, &())
+            .await
+            .unwrap();
+
+        match post::route(axum::extract::State(state.clone()), headers, multipart).await {
+            Ok(response) | Err(response) => response.status,
+        }
+    }
+
+    async fn trash_entries(state: &State, uuid: uuid::Uuid) -> Vec<uuid::Uuid> {
+        let server = state.server_manager.get_server(uuid).await.unwrap();
+
+        server
+            .filesystem
+            .trash
+            .visible_entries(&server, &RequestIgnored::default())
+            .await
+            .into_iter()
+            .map(|entry| entry.uuid)
+            .collect()
+    }
+
+    // post::route
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transferred_trash_is_listed() {
+        let uuid = uuid::Uuid::new_v4();
+        let entry = uuid::Uuid::new_v4();
+        let (_temp, state) = destination(uuid).await;
+
+        let status = transfer(&state, uuid, None, &trash_archive(entry)).await;
+
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(trash_entries(&state, uuid).await, [entry]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trash_from_multiplex_streams_is_listed() {
+        let uuid = uuid::Uuid::new_v4();
+        let entry = uuid::Uuid::new_v4();
+        let (_temp, state) = destination(uuid).await;
+
+        let main_archive = archive(&[("a.txt", "hello")]);
+        let stream_archive = trash_archive(entry);
+        let (status, stream_status) = tokio::join!(
+            transfer(
+                &state,
+                uuid,
+                Some(("Multiplex-Stream-Count", "1")),
+                &main_archive
+            ),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while state.server_manager.get_server(uuid).await.is_none() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+
+                transfer(
+                    &state,
+                    uuid,
+                    Some(("Multiplex-Stream", "0")),
+                    &stream_archive,
+                )
+                .await
+            }
+        );
+
+        assert_eq!(stream_status, axum::http::StatusCode::OK);
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(trash_entries(&state, uuid).await, [entry]);
+    }
 }

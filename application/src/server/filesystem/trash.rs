@@ -31,6 +31,7 @@ const RESTORATION_LIFETIME: jiff::SignedDuration = jiff::SignedDuration::from_ho
 pub enum TrashSource {
     Api,
     Schedule,
+    Unknown,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -89,6 +90,7 @@ impl TrashMeta {
             file: !self.directory,
             size,
             deleted: self.deleted,
+            unknown_origin: self.source == TrashSource::Unknown,
         }
     }
 }
@@ -109,6 +111,7 @@ pub struct TrashEntry {
     pub file: bool,
     pub size: u64,
     pub deleted: jiff::Timestamp,
+    pub unknown_origin: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +174,10 @@ fn is_full_at(server: &crate::server::Server, usage: u64) -> bool {
 
 fn entry_directory(uuid: uuid::Uuid) -> PathBuf {
     Path::new(TRASH_DIRECTORY).join(uuid.to_string())
+}
+
+fn temporary_meta_name(uuid: uuid::Uuid) -> String {
+    format!("{META_FILE}.{uuid}.tmp")
 }
 
 fn payload_path(uuid: uuid::Uuid, name: &str) -> PathBuf {
@@ -312,6 +319,17 @@ impl TrashManager {
         self.entries.read().await.get(&uuid).cloned()
     }
 
+    async fn is_hidden(
+        server: &crate::server::Server,
+        meta: &TrashMeta,
+        ignored: &RequestIgnored,
+    ) -> bool {
+        (meta.source == TrashSource::Unknown && ignored.0.is_some())
+            || ignored
+                .is_ignored(server, Path::new(&meta.path), meta.file_type())
+                .await
+    }
+
     pub async fn get_visible(
         &self,
         server: &crate::server::Server,
@@ -319,10 +337,7 @@ impl TrashManager {
         ignored: &RequestIgnored,
     ) -> Option<TrashMeta> {
         let meta = self.get(uuid).await?;
-        if ignored
-            .is_ignored(server, Path::new(&meta.path), meta.file_type())
-            .await
-        {
+        if Self::is_hidden(server, &meta, ignored).await {
             return None;
         }
 
@@ -360,10 +375,7 @@ impl TrashManager {
     ) -> Vec<TrashEntry> {
         let mut entries = Vec::new();
         for (uuid, meta) in self.entries().await {
-            if ignored
-                .is_ignored(server, Path::new(&meta.path), meta.file_type())
-                .await
-            {
+            if Self::is_hidden(server, &meta, ignored).await {
                 continue;
             }
 
@@ -572,7 +584,7 @@ impl TrashManager {
     }
 
     /// Rebuilds the index from `.trash/*/meta.json`, dropping entry directories whose
-    /// payload never arrived.
+    /// payload never arrived and recovering payloads whose metadata is gone.
     pub async fn load(&self, filesystem: &CapFilesystem) {
         let mut read_dir = match filesystem.async_read_dir(TRASH_DIRECTORY).await {
             Ok(read_dir) => read_dir,
@@ -620,6 +632,25 @@ impl TrashManager {
                     );
                     continue;
                 }
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    match Self::recover_entry(filesystem, uuid).await {
+                        Ok(Some(meta)) => {
+                            entries.insert(uuid, meta);
+                        }
+                        Ok(None) => {}
+                        Err(err) => tracing::warn!(
+                            path = %filesystem.base_path.display(),
+                            entry = %uuid,
+                            "failed to recover trash entry without metadata: {:#?}",
+                            err
+                        ),
+                    }
+                    continue;
+                }
                 Err(err) => {
                     tracing::warn!(
                         path = %filesystem.base_path.display(),
@@ -661,9 +692,95 @@ impl TrashManager {
         self.publish_usage().await;
     }
 
+    /// Gives a payload that lost its metadata a new one, or removes the entry directory
+    /// when it is empty. The deletion time starts over so retention does not purge the
+    /// entry before anyone has seen it.
+    async fn recover_entry(
+        filesystem: &CapFilesystem,
+        uuid: uuid::Uuid,
+    ) -> Result<Option<TrashMeta>, anyhow::Error> {
+        let entry_directory = entry_directory(uuid);
+        let temporary_path = entry_directory.join(temporary_meta_name(uuid));
+
+        let mut names = Vec::new();
+        let mut read_dir = filesystem.async_read_dir(&entry_directory).await?;
+        while let Some(entry) = read_dir.next_entry().await {
+            let (_, name) = entry?;
+            if name != temporary_meta_name(uuid) {
+                names.push(name);
+            }
+        }
+
+        let name = match names.as_slice() {
+            [] => {
+                filesystem.async_remove_dir_all(&entry_directory, 1).await?;
+                return Ok(None);
+            }
+            [name] => name.as_str(),
+            _ => return Err(anyhow::anyhow!("entry holds more than one payload")),
+        };
+
+        let metadata = filesystem
+            .async_symlink_metadata(entry_directory.join(name))
+            .await?;
+        let meta = TrashMeta {
+            path: name.into(),
+            name: name.into(),
+            directory: metadata.is_dir(),
+            size: if metadata.is_dir() { 0 } else { metadata.len() },
+            deleted: jiff::Timestamp::now(),
+            source: TrashSource::Unknown,
+            restorations: Vec::new(),
+        };
+        if !meta.is_valid() {
+            return Err(anyhow::anyhow!("entry payload has an invalid name"));
+        }
+
+        let result = async {
+            filesystem
+                .async_write(&temporary_path, serde_json::to_vec(&meta)?)
+                .await?;
+            filesystem
+                .async_rename(&temporary_path, filesystem, entry_directory.join(META_FILE))
+                .await?;
+
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = result {
+            tracing::warn!(
+                path = %filesystem.base_path.display(),
+                entry = %uuid,
+                "failed to write metadata of recovered trash entry: {:#?}",
+                err
+            );
+        }
+
+        Ok(Some(meta))
+    }
+
     /// Moves `path` into the trash. The metadata file is written before the payload is
     /// renamed, so a crash in between leaves an orphan that [`Self::load`] drops.
     pub async fn trash(
+        &self,
+        server: &crate::server::Server,
+        path: &Path,
+        source: TrashSource,
+    ) -> Result<TrashEntry, anyhow::Error> {
+        let server = server.clone();
+        let path = path.to_path_buf();
+
+        tokio::spawn(async move {
+            server
+                .filesystem
+                .trash
+                .trash_inner(&server, &path, source)
+                .await
+        })
+        .await?
+    }
+
+    async fn trash_inner(
         &self,
         server: &crate::server::Server,
         path: &Path,
@@ -783,7 +900,28 @@ impl TrashManager {
         target: &Path,
         overwrite: bool,
     ) -> Result<RestoreOutcome, anyhow::Error> {
-        let _guard = self.lock_entry(uuid).await;
+        let guard = self.lock_entry(uuid).await;
+        let server = server.clone();
+        let target = target.to_path_buf();
+
+        tokio::spawn(async move {
+            server
+                .filesystem
+                .trash
+                .restore_locked(&server, uuid, &target, overwrite, guard)
+                .await
+        })
+        .await?
+    }
+
+    async fn restore_locked(
+        &self,
+        server: &crate::server::Server,
+        uuid: uuid::Uuid,
+        target: &Path,
+        overwrite: bool,
+        _guard: OwnedMutexGuard<()>,
+    ) -> Result<RestoreOutcome, anyhow::Error> {
         let Some(meta) = self.get(uuid).await else {
             return Ok(RestoreOutcome::Missing);
         };
@@ -857,7 +995,30 @@ impl TrashManager {
         target: &Path,
         overwrite: bool,
     ) -> Result<InnerRestoreOutcome, anyhow::Error> {
-        let _guard = self.lock_entry(uuid).await;
+        let guard = self.lock_entry(uuid).await;
+        let server = server.clone();
+        let inner = inner.to_path_buf();
+        let target = target.to_path_buf();
+
+        tokio::spawn(async move {
+            server
+                .filesystem
+                .trash
+                .restore_inner_locked(&server, uuid, &inner, &target, overwrite, guard)
+                .await
+        })
+        .await?
+    }
+
+    async fn restore_inner_locked(
+        &self,
+        server: &crate::server::Server,
+        uuid: uuid::Uuid,
+        inner: &Path,
+        target: &Path,
+        overwrite: bool,
+        guard: OwnedMutexGuard<()>,
+    ) -> Result<InnerRestoreOutcome, anyhow::Error> {
         let Some(mut meta) = self.get(uuid).await else {
             return Ok(InnerRestoreOutcome::Missing);
         };
@@ -929,7 +1090,7 @@ impl TrashManager {
         let original = Path::new(meta.path.as_str()).join(inner);
         self.finish_inner_move(server, uuid, meta, file_type, &original, &target)
             .await;
-        self.purge_if_spent(server, uuid).await;
+        self.purge_if_spent(server, uuid, guard).await;
 
         Ok(InnerRestoreOutcome::Restored(restoration))
     }
@@ -964,7 +1125,12 @@ impl TrashManager {
     }
 
     /// [`Self::purge_locked`] for entries [`Self::is_spent`] reports.
-    async fn purge_if_spent(&self, server: &crate::server::Server, uuid: uuid::Uuid) -> bool {
+    async fn purge_if_spent(
+        &self,
+        server: &crate::server::Server,
+        uuid: uuid::Uuid,
+        guard: OwnedMutexGuard<()>,
+    ) -> bool {
         let Some(meta) = self.get(uuid).await else {
             return false;
         };
@@ -972,7 +1138,7 @@ impl TrashManager {
             return false;
         }
 
-        match self.purge_locked(server, uuid).await {
+        match self.purge_locked(server, uuid, guard).await {
             Ok(purged) => purged,
             Err(err) => {
                 tracing::error!(
@@ -990,8 +1156,8 @@ impl TrashManager {
     async fn purge_spent(&self, server: &crate::server::Server) -> usize {
         let mut purged = 0;
         for (uuid, _) in self.entries().await {
-            let _guard = self.lock_entry(uuid).await;
-            if self.purge_if_spent(server, uuid).await {
+            let guard = self.lock_entry(uuid).await;
+            if self.purge_if_spent(server, uuid, guard).await {
                 purged += 1;
             }
         }
@@ -1005,7 +1171,26 @@ impl TrashManager {
         uuid: uuid::Uuid,
         id: uuid::Uuid,
     ) -> Result<ReturnOutcome, anyhow::Error> {
-        let _guard = self.lock_entry(uuid).await;
+        let guard = self.lock_entry(uuid).await;
+        let server = server.clone();
+
+        tokio::spawn(async move {
+            server
+                .filesystem
+                .trash
+                .return_restoration_locked(&server, uuid, id, guard)
+                .await
+        })
+        .await?
+    }
+
+    async fn return_restoration_locked(
+        &self,
+        server: &crate::server::Server,
+        uuid: uuid::Uuid,
+        id: uuid::Uuid,
+        _guard: OwnedMutexGuard<()>,
+    ) -> Result<ReturnOutcome, anyhow::Error> {
         let Some(mut meta) = self.get(uuid).await else {
             return Ok(ReturnOutcome::Unavailable);
         };
@@ -1074,6 +1259,7 @@ impl TrashManager {
         to: &Path,
     ) {
         if file_type.is_file()
+            && meta.source != TrashSource::Unknown
             && from != to
             && let Err(err) = server
                 .diff
@@ -1121,7 +1307,7 @@ impl TrashManager {
 
         let entry_directory = entry_directory(uuid);
         let meta_path = entry_directory.join(META_FILE);
-        let temporary_path = entry_directory.join(format!("{META_FILE}.{uuid}.tmp"));
+        let temporary_path = entry_directory.join(temporary_meta_name(uuid));
         let previous_size = filesystem
             .async_symlink_metadata(&meta_path)
             .await
@@ -1147,13 +1333,31 @@ impl TrashManager {
         server: &crate::server::Server,
         uuid: uuid::Uuid,
     ) -> Result<bool, anyhow::Error> {
-        let _guard = self.lock_entry(uuid).await;
+        let guard = self.lock_entry(uuid).await;
 
-        self.purge_locked(server, uuid).await
+        self.purge_locked(server, uuid, guard).await
     }
 
-    /// [`Self::purge`] for callers already holding the entry lock.
+    /// [`Self::purge`] for callers already holding the entry lock. Runs in its own task, which
+    /// keeps the lock, so a dropped caller cannot stop it between the deletion and the usage
+    /// update.
     async fn purge_locked(
+        &self,
+        server: &crate::server::Server,
+        uuid: uuid::Uuid,
+        guard: OwnedMutexGuard<()>,
+    ) -> Result<bool, anyhow::Error> {
+        let server = server.clone();
+
+        tokio::spawn(async move {
+            let _guard = guard;
+
+            server.filesystem.trash.purge_inner(&server, uuid).await
+        })
+        .await?
+    }
+
+    async fn purge_inner(
         &self,
         server: &crate::server::Server,
         uuid: uuid::Uuid,
@@ -1171,7 +1375,7 @@ impl TrashManager {
         }
 
         let size = self.stored_size(uuid, &meta).await;
-        let result = server.filesystem.truncate_path(entry_directory(uuid)).await;
+        let result = Self::remove_entry(&server.filesystem, uuid, &meta).await;
         if result.is_ok() {
             let mut unreflected = self.unreflected_purges.lock();
             unreflected.1 = unreflected.1.saturating_add(size);
@@ -1179,12 +1383,36 @@ impl TrashManager {
         self.publish_usage().await;
 
         if let Err(err) = result {
-            self.entries.write().await.insert(uuid, meta);
+            if server
+                .filesystem
+                .async_symlink_metadata(entry_directory(uuid).join(META_FILE))
+                .await
+                .is_ok()
+            {
+                self.entries.write().await.insert(uuid, meta);
+            }
 
             return Err(err);
         }
 
         Ok(true)
+    }
+
+    /// Removes the payload before the metadata, so an interrupted removal leaves an entry
+    /// that [`Self::load`] still recognizes.
+    async fn remove_entry(
+        filesystem: &super::Filesystem,
+        uuid: uuid::Uuid,
+        meta: &TrashMeta,
+    ) -> Result<(), anyhow::Error> {
+        let payload_path = payload_path(uuid, &meta.name);
+        match filesystem.async_symlink_metadata(&payload_path).await {
+            Ok(_) => filesystem.truncate_path(&payload_path).await?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        filesystem.truncate_path(entry_directory(uuid)).await
     }
 
     fn should_purge(
@@ -2665,6 +2893,409 @@ mod tests {
                     "{name}"
                 );
             }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn purge_deletes_the_payload_before_its_metadata() {
+        use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+
+        Server::with_mock(|server| async move {
+            let entry = trash_world(&server).await;
+            let entry_dir = root(&server).join(".trash").join(entry.uuid.to_string());
+
+            let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap();
+            inotify::add_watch(&fd, &entry_dir, WatchFlags::DELETE).unwrap();
+
+            let trash = &server.filesystem.trash;
+            assert!(trash.purge(&server, entry.uuid).await.unwrap());
+
+            let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+            let mut reader = inotify::Reader::new(&fd, &mut buffer);
+            let mut deleted = Vec::new();
+            while let Ok(event) = reader.next() {
+                if !event.events().contains(ReadFlags::IGNORED) {
+                    deleted.push(event.file_name().unwrap().to_str().unwrap().to_string());
+                }
+            }
+            assert_eq!(deleted, ["world", "meta.json"]);
+        });
+    }
+
+    #[test]
+    fn abandoned_purge_still_deletes_the_entry_and_its_usage() {
+        Server::with_mock(|server| async move {
+            let entry = trash_world(&server).await;
+            let entry_dir = root(&server).join(".trash").join(entry.uuid.to_string());
+            assert!(server.resource_usage().trash_bytes > 0);
+
+            let stall = server.filesystem.disk_usage.write().await;
+            {
+                let purge = server.filesystem.trash.purge_many(&server, [entry.uuid]);
+                tokio::pin!(purge);
+                assert!(futures::poll!(&mut purge).is_pending());
+                tokio::task::yield_now().await;
+            }
+            drop(stall);
+
+            let mut usage = server.subscribe_resource_usage();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                usage.wait_for(|usage| usage.trash_bytes == 0),
+            )
+            .await
+            .expect("abandoned purge never lowered the usage")
+            .unwrap();
+            assert!(!entry_dir.exists());
+            assert!(server.filesystem.trash.get(entry.uuid).await.is_none());
+        });
+    }
+
+    #[test]
+    fn restore_waits_for_an_abandoned_purge() {
+        Server::with_mock(|server| async move {
+            let entry = trash_world(&server).await;
+
+            {
+                let purge = server.filesystem.trash.purge_many(&server, [entry.uuid]);
+                tokio::pin!(purge);
+                assert!(futures::poll!(&mut purge).is_pending());
+            }
+
+            let outcome = server
+                .filesystem
+                .trash
+                .restore(&server, entry.uuid, Path::new("restored"), false)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, RestoreOutcome::Missing));
+            assert!(!root(&server).join("restored").exists());
+        });
+    }
+
+    async fn drop_after_move(server: &Server, operation: impl Future, moved: impl Fn() -> bool) {
+        let stall = server.filesystem.trash.entries.read().await;
+        {
+            tokio::pin!(operation);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !moved() {
+                    assert!(futures::poll!(&mut operation).is_pending());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("operation never moved the files");
+        }
+        drop(stall);
+    }
+
+    async fn abandon_after_move(
+        server: &Server,
+        uuid: uuid::Uuid,
+        operation: impl Future,
+        moved: &Path,
+    ) {
+        drop_after_move(server, operation, || moved.exists()).await;
+        drop(server.filesystem.trash.lock_entry(uuid).await);
+    }
+
+    async fn assert_published_usage_is_current(server: &Server) {
+        assert_eq!(
+            server.resource_usage().trash_bytes,
+            physical_usage(&*server.filesystem.disk_usage.read().await)
+        );
+    }
+
+    #[test]
+    fn abandoned_restore_still_completes() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+            let entry = trash_world(&server).await;
+            assert!(server.resource_usage().trash_bytes > 0);
+
+            abandon_after_move(
+                &server,
+                entry.uuid,
+                server
+                    .filesystem
+                    .trash
+                    .restore(&server, entry.uuid, Path::new("restored"), false),
+                &root.join("restored"),
+            )
+            .await;
+
+            assert!(root.join("restored/region/r.mca").is_file());
+            assert!(!root.join(".trash").join(entry.uuid.to_string()).exists());
+            assert!(server.filesystem.trash.is_empty().await);
+            assert_eq!(server.resource_usage().trash_bytes, 0);
+        });
+    }
+
+    #[test]
+    fn abandoned_inner_restore_still_completes() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+            let entry = trash_world(&server).await;
+            let before = server.resource_usage().trash_bytes;
+
+            abandon_after_move(
+                &server,
+                entry.uuid,
+                server.filesystem.trash.restore_inner(
+                    &server,
+                    entry.uuid,
+                    Path::new("region"),
+                    Path::new("restored"),
+                    false,
+                ),
+                &root.join("restored"),
+            )
+            .await;
+
+            assert!(root.join("restored/r.mca").is_file());
+            assert!(!payload(&server, &entry).join("region").exists());
+            let meta = server.filesystem.trash.get(entry.uuid).await.unwrap();
+            assert_eq!(meta.size, 5);
+            assert_eq!(meta.restorations.len(), 1);
+            assert_ne!(server.resource_usage().trash_bytes, before);
+            assert_published_usage_is_current(&server).await;
+        });
+    }
+
+    #[test]
+    fn abandoned_return_still_completes() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+            let entry = trash_world(&server).await;
+            let restoration = restore_region(&server, &entry, "restored").await;
+            let before = server.resource_usage().trash_bytes;
+
+            abandon_after_move(
+                &server,
+                entry.uuid,
+                server
+                    .filesystem
+                    .trash
+                    .return_restoration(&server, entry.uuid, restoration.id),
+                &payload(&server, &entry).join("region"),
+            )
+            .await;
+
+            assert!(!root.join("restored").exists());
+            assert!(payload(&server, &entry).join("region/r.mca").is_file());
+            let meta = server.filesystem.trash.get(entry.uuid).await.unwrap();
+            assert_eq!(meta.size, 15);
+            assert!(meta.restorations.is_empty());
+            assert_ne!(server.resource_usage().trash_bytes, before);
+            assert_published_usage_is_current(&server).await;
+        });
+    }
+
+    #[test]
+    fn abandoned_trash_still_completes() {
+        Server::with_mock(|server| async move {
+            let root = root(&server);
+            std::fs::write(root.join("a.txt"), b"0123456789").unwrap();
+            server
+                .filesystem
+                .async_allocate_in_path(Path::new(""), 10, true)
+                .await;
+            assert_eq!(server.resource_usage().trash_bytes, 0);
+
+            drop_after_move(
+                &server,
+                server
+                    .filesystem
+                    .trash
+                    .trash(&server, Path::new("a.txt"), TrashSource::Api),
+                || !root.join("a.txt").exists(),
+            )
+            .await;
+
+            let mut usage = server.subscribe_resource_usage();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                usage.wait_for(|usage| usage.trash_bytes > 0),
+            )
+            .await
+            .expect("abandoned trash never published its usage")
+            .unwrap();
+
+            assert!(!root.join("a.txt").exists());
+            let entries = server.filesystem.trash.entries().await;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1.path, "a.txt");
+            assert_eq!(
+                std::fs::read(
+                    root.join(".trash")
+                        .join(entries[0].0.to_string())
+                        .join("a.txt")
+                )
+                .unwrap(),
+                b"0123456789"
+            );
+            assert_published_usage_is_current(&server).await;
+        });
+    }
+
+    async fn leftover_world(server: &Server) -> TrashEntry {
+        let entry = trash_world(server).await;
+        std::fs::remove_file(payload(server, &entry).with_file_name("meta.json")).unwrap();
+        reload(server).await;
+
+        entry
+    }
+
+    #[test]
+    fn load_lists_a_leftover_payload_with_unknown_origin() {
+        Server::with_mock(|server| async move {
+            let trash = &server.filesystem.trash;
+            let started = jiff::Timestamp::now();
+            let leftover = leftover_world(&server).await;
+
+            let listed = trash
+                .visible_entries(&server, &RequestIgnored::default())
+                .await;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].uuid, leftover.uuid);
+            assert!(listed[0].unknown_origin);
+            assert_eq!(listed[0].path, "world");
+            assert_eq!(listed[0].name, "world");
+            assert!(listed[0].directory);
+            assert!(listed[0].deleted >= started);
+            assert_eq!(
+                std::fs::read(payload(&server, &leftover).join("region/r.mca")).unwrap(),
+                b"0123456789"
+            );
+
+            reload(&server).await;
+            let relisted = trash
+                .visible_entries(&server, &RequestIgnored::default())
+                .await;
+            assert_eq!(relisted.len(), 1);
+            assert!(relisted[0].unknown_origin);
+            assert_eq!(relisted[0].deleted, listed[0].deleted);
+
+            restore_to(&server, leftover.uuid, "restored").await;
+            assert!(root(&server).join("restored/region/r.mca").is_file());
+        });
+    }
+
+    #[test]
+    fn load_removes_an_empty_leftover() {
+        Server::with_mock(|server| async move {
+            let empty = root(&server)
+                .join(".trash")
+                .join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&empty).unwrap();
+
+            reload(&server).await;
+
+            assert!(!empty.exists());
+            assert!(server.filesystem.trash.is_empty().await);
+        });
+    }
+
+    #[test]
+    fn load_leaves_an_ambiguous_leftover_untouched() {
+        Server::with_mock(|server| async move {
+            let ambiguous = root(&server)
+                .join(".trash")
+                .join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&ambiguous).unwrap();
+            std::fs::write(ambiguous.join("a.txt"), b"a").unwrap();
+            std::fs::write(ambiguous.join("b.txt"), b"b").unwrap();
+
+            reload(&server).await;
+
+            assert_eq!(std::fs::read(ambiguous.join("a.txt")).unwrap(), b"a");
+            assert_eq!(std::fs::read(ambiguous.join("b.txt")).unwrap(), b"b");
+            assert_eq!(std::fs::read_dir(&ambiguous).unwrap().count(), 2);
+            assert!(server.filesystem.trash.is_empty().await);
+        });
+    }
+
+    #[test]
+    fn unknown_origin_is_hidden_from_restricted_requests() {
+        Server::with_mock(|server| async move {
+            let trash = &server.filesystem.trash;
+            leftover_world(&server).await;
+
+            let unrelated = RequestIgnored::compile(&["unrelated"]).unwrap();
+            assert!(trash.visible_entries(&server, &unrelated).await.is_empty());
+            assert_eq!(
+                trash
+                    .visible_entries(&server, &RequestIgnored::default())
+                    .await
+                    .len(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn inner_restore_of_unknown_origin_keeps_live_file_history() {
+        tokio_test::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let state = crate::routes::AppState::mock();
+            {
+                let config = state.config.mutate_in_place_for_testing();
+                config.system.data_directory =
+                    crate::config::SystemPath::new(temp.path().join("data").to_string_lossy());
+                config.system.diffs_directory =
+                    crate::config::SystemPath::new(temp.path().join("diffs").to_string_lossy());
+                config.system.disk_check_use_inotify = false;
+            }
+            std::fs::create_dir(temp.path().join("diffs")).unwrap();
+            let server = Server::mock(uuid::Uuid::new_v4(), state);
+            server.filesystem.disk_checker.abort();
+            let root = root(&server);
+            std::fs::create_dir_all(&root).unwrap();
+            server.filesystem.attach().await;
+
+            let leftover = leftover_world(&server).await;
+            std::fs::create_dir(root.join("world")).unwrap();
+            std::fs::write(root.join("world/level.dat"), b"live").unwrap();
+            server
+                .diff
+                .record_edit(
+                    "world/level.dat",
+                    Some(b"old".to_vec()),
+                    b"live".to_vec(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let before = server.diff.list("world/level.dat").await.unwrap().len();
+            assert!(before > 0);
+
+            let outcome = server
+                .filesystem
+                .trash
+                .restore_inner(
+                    &server,
+                    leftover.uuid,
+                    Path::new("level.dat"),
+                    Path::new("elsewhere/level.dat"),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(outcome, InnerRestoreOutcome::Restored(_)));
+
+            assert_eq!(
+                server.diff.list("world/level.dat").await.unwrap().len(),
+                before
+            );
+            assert!(
+                server
+                    .diff
+                    .list("elsewhere/level.dat")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         });
     }
 
