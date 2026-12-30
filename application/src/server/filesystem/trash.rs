@@ -3246,6 +3246,11 @@ mod tests {
                 config.system.diffs_directory =
                     crate::config::SystemPath::new(temp.path().join("diffs").to_string_lossy());
                 config.system.disk_check_use_inotify = false;
+                #[cfg(unix)]
+                {
+                    config.system.user.uid = rustix::process::geteuid().as_raw();
+                    config.system.user.gid = rustix::process::getegid().as_raw();
+                }
             }
             std::fs::create_dir(temp.path().join("diffs")).unwrap();
             let server = Server::mock(uuid::Uuid::new_v4(), state);

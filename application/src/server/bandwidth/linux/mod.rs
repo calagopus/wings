@@ -23,6 +23,7 @@ pub const HELPER_ARG: &str = "__wings-bandwidth";
 
 const HANDLE: u16 = 0x5742;
 const IFB: &str = super::IFB_DEVICE;
+const TUNDRA_LINK: &str = "tundra0";
 const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_USERNS_DEPTH: usize = 32;
 
@@ -282,13 +283,14 @@ fn apply_here(limits: BandwidthLimits, relay: bool) -> Result<(), anyhow::Error>
             route.add_ingress(link.index)?;
             route.redirect(link.index, ifb.index)
         }
-        None => {
-            route.delete_ingress(link.index)?;
-            match links.iter().find(|candidate| candidate.name == IFB) {
-                Some(ifb) => route.delete_link(ifb.index),
-                None => Ok(()),
+        // without ifb the qdisc belongs to tundra, which hooks into the same one
+        None => match links.iter().find(|candidate| candidate.name == IFB) {
+            Some(ifb) => {
+                route.delete_ingress(link.index)?;
+                route.delete_link(ifb.index)
             }
-        }
+            None => Ok(()),
+        },
     }
     .with_context(|| format!("failed to shape download on {}", link.name))
 }
@@ -307,9 +309,9 @@ fn relayed(shaping: Shaping) -> Shaping {
 }
 
 fn container_link(links: &[Link]) -> Result<Link, anyhow::Error> {
-    let mut candidates = links
-        .iter()
-        .filter(|link| link.is_up() && !link.is_loopback() && link.name != IFB);
+    let mut candidates = links.iter().filter(|link| {
+        link.is_up() && !link.is_loopback() && link.name != IFB && link.name != TUNDRA_LINK
+    });
 
     match (candidates.next(), candidates.next()) {
         (Some(link), None) => Ok(link.clone()),
@@ -374,6 +376,7 @@ mod tests {
             link(1, "lo", UP | LinkFlags::Loopback),
             link(2, "tunl0", LinkFlags::empty()),
             link(3, IFB, UP),
+            link(4, TUNDRA_LINK, UP),
             link(17, "eth0", UP),
         ];
 

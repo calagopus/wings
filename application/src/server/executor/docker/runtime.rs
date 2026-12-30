@@ -24,6 +24,7 @@ impl ContainerRuntimeKind {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[inline]
     pub const fn uses_host_kernel(self) -> bool {
         matches!(self, Self::Auto)
