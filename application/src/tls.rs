@@ -1,8 +1,19 @@
+use axum_server::accept::Accept;
+use compact_str::format_compact;
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use std::{io, sync::Arc};
+use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+const PLAINTEXT_TIMEOUT: Duration = Duration::from_secs(10);
+const PLAINTEXT_DRAIN_LIMIT: u64 = 1024 * 1024;
+const PLAINTEXT_BODY: &str =
+    r#"{"error":"this port only accepts https, but the request was sent over http"}"#;
 
 pub async fn server_config(cert: &str, key: &str, ktls: bool) -> io::Result<Arc<ServerConfig>> {
     let (cert, key) = (cert.to_owned(), key.to_owned());
@@ -30,6 +41,62 @@ pub async fn server_config(cert: &str, key: &str, ktls: bool) -> io::Result<Arc<
     })
     .await
     .map_err(io::Error::other)?
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpsOnlyAcceptor<A> {
+    inner: A,
+}
+
+impl<A> HttpsOnlyAcceptor<A> {
+    pub fn new(inner: A) -> Self {
+        Self { inner }
+    }
+}
+
+impl<A: Accept<TcpStream, S, Future: Send> + Clone + Send + Sync + 'static, S: Send + 'static>
+    Accept<TcpStream, S> for HttpsOnlyAcceptor<A>
+{
+    type Stream = A::Stream;
+    type Service = A::Service;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        let inner = self.inner.clone();
+
+        Box::pin(async move {
+            let mut first = [0];
+            tokio::time::timeout(PLAINTEXT_TIMEOUT, stream.peek(&mut first)).await??;
+
+            if matches!(first, [b'A'..=b'Z']) {
+                tokio::time::timeout(PLAINTEXT_TIMEOUT, reject_plaintext(stream)).await??;
+
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "plaintext http request on https listener",
+                ));
+            }
+
+            inner.accept(stream, service).await
+        })
+    }
+}
+
+async fn reject_plaintext(mut stream: TcpStream) -> io::Result<()> {
+    let response = format_compact!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PLAINTEXT_BODY}",
+        PLAINTEXT_BODY.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await?;
+
+    tokio::io::copy(
+        &mut stream.take(PLAINTEXT_DRAIN_LIMIT),
+        &mut tokio::io::sink(),
+    )
+    .await?;
+
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -313,6 +380,92 @@ mod ktls {
             let mut out = vec![0; expected().len()];
             stream.read_exact(&mut out).await.expect("read_exact");
             assert_eq!(out, expected());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum_server::accept::DefaultAcceptor;
+    use tokio::net::TcpListener;
+
+    const CLIENT_HELLO: &[u8] = b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00";
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local addr");
+        let client = TcpStream::connect(address).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+
+        (client, server)
+    }
+
+    // HttpsOnlyAcceptor
+
+    #[tokio::test]
+    async fn tls_reaches_inner_with_all_bytes() {
+        let (mut client, server) = socket_pair().await;
+        client.write_all(CLIENT_HELLO).await.expect("write hello");
+
+        let (mut stream, ()) = HttpsOnlyAcceptor::new(DefaultAcceptor)
+            .accept(server, ())
+            .await
+            .expect("inner accept");
+        drop(client);
+
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.expect("read hello");
+        assert_eq!(received, CLIENT_HELLO);
+    }
+
+    #[tokio::test]
+    async fn plaintext_request_with_unread_body_gets_a_readable_error() {
+        let (mut client, server) = socket_pair().await;
+        let length = PLAINTEXT_DRAIN_LIMIT as usize / 2;
+        let mut request =
+            format!("POST /upload HTTP/1.1\r\nHost: node:8080\r\nContent-Length: {length}\r\n\r\n")
+                .into_bytes();
+        request.resize(request.len() + length, b'a');
+
+        let exchange = async move {
+            client.write_all(&request).await.expect("write request");
+            let mut response = String::new();
+            client
+                .read_to_string(&mut response)
+                .await
+                .expect("read response");
+
+            response
+        };
+        let acceptor = HttpsOnlyAcceptor::new(DefaultAcceptor);
+        let (accepted, response) = tokio::join!(acceptor.accept(server, ()), exchange);
+        assert!(accepted.is_err());
+
+        let (head, body) = response.split_once("\r\n\r\n").expect("complete head");
+        assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+        assert!(
+            head.contains(&format!("Content-Length: {}", body.len())),
+            "{head}"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert!(body.get("error").is_some_and(|error| error.is_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_clients_are_dropped() {
+        for sent in ["", "GET / HTTP/1.1\r\n"] {
+            let (mut client, server) = socket_pair().await;
+            client.write_all(sent.as_bytes()).await.expect("write");
+
+            let accepted = tokio::time::timeout(
+                PLAINTEXT_TIMEOUT * 10,
+                HttpsOnlyAcceptor::new(DefaultAcceptor).accept(server, ()),
+            )
+            .await
+            .expect("accept gave up");
+
+            assert!(accepted.is_err(), "{sent:?}");
         }
     }
 }

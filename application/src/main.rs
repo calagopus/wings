@@ -960,7 +960,9 @@ async fn main_rt() {
                             server.http_builder().http2().adaptive_window(true);
 
                             server
-                                .acceptor(crate::tls::KtlsAcceptor::new(rustls_config, ciphers))
+                                .acceptor(crate::tls::HttpsOnlyAcceptor::new(
+                                    crate::tls::KtlsAcceptor::new(rustls_config, ciphers),
+                                ))
                                 .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                                 .await
                         }
@@ -971,10 +973,10 @@ async fn main_rt() {
                             server.http_builder().http2().adaptive_window(true);
 
                             server
-                                .acceptor(
+                                .acceptor(crate::tls::HttpsOnlyAcceptor::new(
                                     axum_server::tls_rustls::RustlsAcceptor::new(rustls_config)
                                         .acceptor(axum_server::accept::NoDelayAcceptor::new()),
-                                )
+                                ))
                                 .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                                 .await
                         }
@@ -989,10 +991,10 @@ async fn main_rt() {
                 server.http_builder().http2().adaptive_window(true);
 
                 server
-                    .acceptor(
+                    .acceptor(crate::tls::HttpsOnlyAcceptor::new(
                         axum_server::tls_rustls::RustlsAcceptor::new(rustls_config)
                             .acceptor(axum_server::accept::NoDelayAcceptor::new()),
-                    )
+                    ))
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                     .await
             };
